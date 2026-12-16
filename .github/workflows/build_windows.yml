@@ -22,7 +22,9 @@ concurrency:
 jobs:
   build-windows:
     name: Build Windows (x64)
-    runs-on: windows-latest
+    # windows-latest has MSVC 14.52, which crashes on MapLibre Native's headers:
+    # https://github.com/maplibre/maplibre-native/issues/5004
+    runs-on: windows-2022
     
     steps:
     - name: Enable long paths

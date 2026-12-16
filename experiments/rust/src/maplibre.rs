@@ -64,7 +64,11 @@ pub fn create_map(ui: &MapWindow, share: bool) -> Rc<RefCell<MapLibre>> {
     #[cfg(shared_frames)]
     if share {
         map.attach_window(ui.window());
-        crate::window::before_reconfigure(ui.window(), map.pause_for_window());
+        crate::window::before_reconfigure(
+            ui.window(),
+            map.pause_for_window(),
+            map.resume_after_window(),
+        );
     }
     Rc::new(RefCell::new(map))
 }

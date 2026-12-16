@@ -33,6 +33,7 @@ pub fn select_renderer() -> Result<bool, slint::PlatformError> {
     settings.device_required_limits = wgpu::Limits::default();
     let shared = renderer("femtovg-wgpu")
         .require_wgpu_30(WGPUConfiguration::Automatic(settings))
+        .with_winit_custom_application_handler(LoopWatcher)
         .select();
     match shared {
         Ok(()) => Ok(true),
@@ -52,18 +53,86 @@ pub fn select_renderer() -> Result<bool, slint::PlatformError> {
     Ok(false)
 }
 
+/// What keeps the map off the window's device while Slint may reconfigure the
+/// window's surface.
+#[cfg(shared_frames)]
+struct Gate {
+    pause: Box<dyn Fn()>,
+    resume: Box<dyn Fn()>,
+}
+
+#[cfg(shared_frames)]
+thread_local! {
+    /// The backend is selected, and takes its handler, before there is a map to
+    /// pause, so `LoopWatcher` finds the map's gate here.
+    static GATE: std::cell::OnceCell<Gate> = const { std::cell::OnceCell::new() };
+}
+
+/// Pauses the map while the event loop is awake, and lets it go on once the
+/// loop is about to sleep.
+#[cfg(shared_frames)]
+struct LoopWatcher;
+
+#[cfg(shared_frames)]
+impl slint::winit_030::CustomApplicationHandler for LoopWatcher {
+    fn new_events(
+        &mut self,
+        _event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
+        _cause: slint::winit_030::winit::event::StartCause,
+    ) -> slint::winit_030::EventResult {
+        GATE.with(|gate| {
+            if let Some(gate) = gate.get() {
+                (gate.pause)();
+            }
+        });
+        slint::winit_030::EventResult::Propagate
+    }
+
+    fn about_to_wait(
+        &mut self,
+        _event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
+    ) -> slint::winit_030::EventResult {
+        GATE.with(|gate| {
+            if let Some(gate) = gate.get() {
+                (gate.resume)();
+            }
+        });
+        slint::winit_030::EventResult::Propagate
+    }
+}
+
 /// Calls `pause` whenever Slint may be about to reconfigure the window's
-/// surface. wgpu waits for the device to go idle before it does that, and
-/// fails, which panics in Slint, if another thread submits work meanwhile.
+/// surface, and `resume` once it no longer is. wgpu waits for the device to go
+/// idle before it reconfigures, and fails, which panics in Slint, if another
+/// thread submits work meanwhile.
 ///
-/// Resize events alone are not enough. Slint also reconfigures while drawing,
-/// when the surface turns out to be out of date, and on X11 the window has its
-/// new size before the event for it arrives. So this pauses for every draw.
+/// Slint reconfigures in three places:
+///
+/// - On a resize event.
+/// - While drawing, when the surface turns out to be out of date. On X11 the
+///   window has its new size before the event for it arrives.
+/// - From a timer, when it resizes the window itself, such as to fit a minimum
+///   size that changed. On Wayland it does not wait for an event to do so.
+///
+/// No window event announces the last, so `LoopWatcher` pauses for as long as
+/// the event loop is awake. The map may resume before that, once Slint has
+/// drawn the window, so this pauses again for every resize and draw.
 ///
 /// Slint keeps a single winit event filter per window, and this takes it.
 #[cfg(shared_frames)]
-pub fn before_reconfigure(window: &slint::Window, pause: impl Fn() + 'static) {
+pub fn before_reconfigure(
+    window: &slint::Window,
+    pause: impl Fn() + Clone + 'static,
+    resume: impl Fn() + 'static,
+) {
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+    let gate = Gate {
+        pause: Box::new(pause.clone()),
+        resume: Box::new(resume),
+    };
+    let first = GATE.with(|slot| slot.set(gate).is_ok());
+    debug_assert!(first, "only one map can share the window's device");
 
     window.on_winit_window_event(move |_window, event| {
         if matches!(

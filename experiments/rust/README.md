@@ -98,8 +98,9 @@ Three things about sharing are easy to break:
   so `src/window.rs` asks for WebGPU's defaults.
 - The map must not submit work while wgpu reconfigures the window's surface, or
   Slint panics. That happens on a resize, but also in any draw that finds the
-  surface out of date, as on X11. So the map is paused from each resize or
-  redraw event until Slint has drawn the window.
+  surface out of date, as on X11, and from a timer when Slint resizes the window
+  itself, as on Wayland. So the map is paused while the event loop is awake. It
+  goes on once Slint has drawn the window, or the loop is about to sleep.
 - A texture goes back to the map only once the GPU has finished the draws that
   sampled it.
 

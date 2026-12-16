@@ -1,9 +1,10 @@
 //! What the window is drawn with, and how the map stays out of its way.
 
-/// Draws the window with Skia through wgpu, so the map can render on the same
+/// Draws the window with FemtoVG through wgpu, so the map can render on the same
 /// device and its frames can be shown as textures. `MAPLIBRE_READBACK=1` keeps
-/// Skia but reads frames back, to compare; `SLINT_BACKEND` overrides the lot.
-/// Frames are read back as well where no GPU is fit for sharing.
+/// that but reads frames back, to compare; `SLINT_BACKEND` overrides the lot.
+/// Where no GPU is fit for sharing, FemtoVG draws through OpenGL instead and
+/// frames are read back as well.
 ///
 /// Returns whether the map should share its frames with the window rather than
 /// have them read back.
@@ -14,9 +15,9 @@ pub fn select_renderer() -> Result<bool, slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_some() {
         return Ok(false);
     }
-    let skia = || slint::BackendSelector::new().renderer_name("skia".to_owned());
+    let renderer = |name: &str| slint::BackendSelector::new().renderer_name(name.to_owned());
     if std::env::var_os("MAPLIBRE_READBACK").is_some() {
-        skia().select()?;
+        renderer("femtovg-wgpu").select()?;
         return Ok(false);
     }
 
@@ -30,16 +31,17 @@ pub fn select_renderer() -> Result<bool, slint::PlatformError> {
     // in a vertex shader. The map's shaders use them, so ask for WebGPU's own
     // defaults, which is what mln-rs asks for when it makes a device itself.
     settings.device_required_limits = wgpu::Limits::default();
-    let shared = skia()
+    let shared = renderer("femtovg-wgpu")
         .require_wgpu_30(WGPUConfiguration::Automatic(settings))
         .select();
     match shared {
         Ok(()) => Ok(true),
         // Such as a Linux machine without a Vulkan driver for its GPU. Slint
         // has not settled on a backend yet, so another can still be selected.
+        // Left to itself it would skip OpenGL and draw in software.
         Err(error) => {
             eprintln!("cannot share frames with the window: {error}; reading frames back");
-            skia().select()?;
+            renderer("femtovg").select()?;
             Ok(false)
         }
     }

@@ -953,7 +953,7 @@ impl Engine {
             size: MapSize::new(self.size.0, self.size.1),
             ring: borrowed,
             device,
-            // Skia draws on the very queue wgpu submits to, so a frame is
+            // Slint draws on the very queue the map submits to, so a frame is
             // drawn before the window samples it without waiting for the GPU.
             producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
         });

@@ -82,7 +82,7 @@ Debug builds draw the map slowly. Use a release build to judge how it runs.
 The map runs on a thread of its own. The UI thread posts commands to it and
 picks up finished frames. There are two ways for a frame to get across:
 
-- **Shared**, on macOS and Linux. Slint draws the window with Skia through wgpu,
+- **Shared**, on macOS and Linux. Slint draws the window with FemtoVG through wgpu,
   and mln-rs renders through wgpu too. The map renders into a ring of textures
   on the window's own device, and Slint shows each one as it is. Nothing is
   copied through host memory.

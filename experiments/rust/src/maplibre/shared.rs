@@ -1,6 +1,6 @@
 //! Frames handed to Slint as textures instead of being read back.
 //!
-//! Slint's Skia draws the window through wgpu, and mln-rs renders through
+//! Slint's FemtoVG draws the window through wgpu, and mln-rs renders through
 //! wgpu as well, so the map is handed the window's own device: it renders
 //! into a ring of textures made on that device, and each frame goes to
 //! `slint::Image` as the `wgpu::Texture` it already is. A frame then costs the
@@ -136,9 +136,10 @@ impl Bridge {
     /// Hands back the frames taken off screen once the GPU work submitted so
     /// far has finished.
     ///
-    /// This runs while Slint is still drawing, before Skia submits this draw,
-    /// so it covers the draws before it — and only those can have sampled a
-    /// frame that left the screen before this one began.
+    /// This runs at the end of a draw, so it covers every draw before this one
+    /// at least, whether or not the renderer has submitted this one yet. Only
+    /// those can have sampled a frame that left the screen before this one
+    /// began.
     fn retire(&mut self) {
         if self.retiring.is_empty() {
             return;

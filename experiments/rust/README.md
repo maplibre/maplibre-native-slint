@@ -20,7 +20,9 @@ The render thread and the shared frames come from
 
 - Rust 1.98 or newer
 - On Linux, the development packages for fontconfig and OpenSSL, and a Vulkan
-  driver to share frames with the window. Without one, frames are read back
+  driver. mln-rs draws with nothing else there, so without one the window opens
+  but the map stays blank. A software driver such as Mesa's lavapipe will do,
+  but frames are then read back
 
 ## Building
 
@@ -87,8 +89,8 @@ picks up finished frames. There are two ways for a frame to get across:
   on the window's own device, and Slint shows each one as it is. Nothing is
   copied through host memory.
 - **Read back**, everywhere else, where no GPU is fit for sharing, and until the
-  window's device is known. The
-  map renders on a wgpu device of its own and the pixels are copied.
+  window's device is known. The map renders on a wgpu device of its own and the
+  pixels are copied. On Linux that device needs a Vulkan driver too.
 
 Three things about sharing are easy to break:
 
@@ -129,6 +131,11 @@ They need a graphics device but no display and no network. They read frames
 back, so they say nothing about sharing: run the app for that.
 
 ## Troubleshooting
+
+### The window opens but the map is blank
+
+If the log repeats `creating the map failed: No adapter found` on Linux, there
+is no Vulkan driver. Install the one for your GPU, or Mesa's software driver.
 
 ### Display issues on headless environments
 

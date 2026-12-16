@@ -1,5 +1,11 @@
 # Running on Raspberry Pi / embedded Linux (KMS, software GL)
 
+> **Not checked since the move to mln-rs.** Everything below was verified with
+> the earlier `maplibre_native` build, which created an EGL context of its own.
+> mln-rs renders through wgpu instead, so the map needs a Vulkan or OpenGL
+> adapter that wgpu accepts, and the EGL variables below may no longer be what
+> decides whether it starts. `SLINT_BACKEND` still selects reading frames back.
+
 This guide describes how to run the Rust demo on a Raspberry Pi (or any
 console-only Linux box with no X11/Wayland), rendering directly to a
 DRM/KMS display such as a small SPI/HDMI LCD.

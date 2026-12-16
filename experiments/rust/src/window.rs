@@ -1,0 +1,71 @@
+//! What the window is drawn with, and how the map stays out of its way.
+
+/// Draws the window with Skia through wgpu, so the map can render on the same
+/// device and its frames can be shown as textures. `MAPLIBRE_READBACK=1` keeps
+/// Skia but reads frames back, to compare; `SLINT_BACKEND` overrides the lot.
+/// Frames are read back as well where no GPU is fit for sharing.
+///
+/// Returns whether the map should share its frames with the window rather than
+/// have them read back.
+#[cfg(shared_frames)]
+pub fn select_renderer() -> Result<bool, slint::PlatformError> {
+    use slint::wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu};
+
+    if std::env::var_os("SLINT_BACKEND").is_some() {
+        return Ok(false);
+    }
+    let skia = || slint::BackendSelector::new().renderer_name("skia".to_owned());
+    if std::env::var_os("MAPLIBRE_READBACK").is_some() {
+        skia().select()?;
+        return Ok(false);
+    }
+
+    let mut settings = WGPUSettings::default();
+    settings.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
+    // Slint asks for WebGL2's limits by default, which allow no storage buffers
+    // in a vertex shader. The map's shaders use them, so ask for WebGPU's own
+    // defaults, which is what mln-rs asks for when it makes a device itself.
+    settings.device_required_limits = wgpu::Limits::default();
+    let shared = skia()
+        .require_wgpu_30(WGPUConfiguration::Automatic(settings))
+        .select();
+    match shared {
+        Ok(()) => Ok(true),
+        // Such as a Linux machine without a Vulkan driver for its GPU. Slint
+        // has not settled on a backend yet, so another can still be selected.
+        Err(error) => {
+            eprintln!("cannot share frames with the window: {error}; reading frames back");
+            skia().select()?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(not(shared_frames))]
+pub fn select_renderer() -> Result<bool, slint::PlatformError> {
+    Ok(false)
+}
+
+/// Calls `pause` whenever the window is about to change size. wgpu waits for
+/// the device to go idle before it reconfigures a surface, and fails, which
+/// panics in Slint, if another thread submits work meanwhile.
+///
+/// Slint keeps a single winit event filter per window, and this takes it.
+#[cfg(shared_frames)]
+pub fn on_resize(window: &slint::Window, pause: impl Fn() + 'static) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+    window.on_winit_window_event(move |_window, event| {
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            pause();
+        }
+        EventResult::Propagate
+    });
+}

@@ -7,29 +7,95 @@ use crate::MMapAdapter;
 use crate::MapWindow;
 
 mod headless;
-use headless::MapCamera;
-use headless::MapLibre;
-pub use headless::create_map;
+#[cfg(shared_frames)]
+mod shared;
+use headless::{Frame, MapCamera, MapLibre};
 
-fn push_camera_state(ui: &MapWindow, camera: MapCamera) {
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The style URL `MAPLIBRE_STYLE_URL` asks for.
+pub fn style_url_override() -> Option<String> {
+    env_value("MAPLIBRE_STYLE_URL")
+}
+
+/// The camera `MMapView` was declared with, overridable via `MAPLIBRE_LAT` /
+/// `MAPLIBRE_LON` / `MAPLIBRE_ZOOM`.
+fn initial_camera(adapter: &MMapAdapter) -> MapCamera {
+    let number = |name, declared: f32| {
+        env_value(name)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(f64::from(declared))
+    };
+    MapCamera {
+        lat: number("MAPLIBRE_LAT", adapter.get_initial_lat()),
+        lon: number("MAPLIBRE_LON", adapter.get_initial_lon()),
+        zoom: number("MAPLIBRE_ZOOM", adapter.get_initial_zoom()),
+        bearing: f64::from(adapter.get_initial_bearing()),
+        pitch: f64::from(adapter.get_initial_pitch()),
+    }
+    .clamped()
+}
+
+/// Starts the map with what `MMapView` published in the adapter's `initial-*`
+/// properties. `share` hands its frames to the window as textures rather than
+/// reading them back; see `shared`.
+pub fn create_map(ui: &MapWindow, share: bool) -> Rc<RefCell<MapLibre>> {
     let adapter = ui.global::<MMapAdapter>();
+    let style_url = style_url_override().unwrap_or_else(|| adapter.get_initial_style_url().into());
+    let map = MapLibre::new(
+        ui.get_map_size(),
+        style_url,
+        initial_camera(&adapter),
+        share,
+        {
+            // A finished frame runs the tick at once, so the frame rate is not
+            // held to the 16 ms timer in `MMapView`.
+            let ui = ui.as_weak();
+            move || {
+                let _ = ui.upgrade_in_event_loop(|ui| ui.global::<MMapAdapter>().invoke_tick());
+            }
+        },
+    );
+    #[cfg(shared_frames)]
+    if share {
+        map.attach_window(ui.window());
+        crate::window::on_resize(ui.window(), map.pause_for_resize());
+    }
+    Rc::new(RefCell::new(map))
+}
+
+/// Publishes the newest frame, the camera and the map's state to the UI.
+fn push_state(ui: &MapWindow, map: &mut MapLibre) {
+    let adapter = ui.global::<MMapAdapter>();
+    if let Some(image) = map.take_frame().and_then(|frame| frame_image(map, frame)) {
+        adapter.set_frame(image);
+    }
+
+    let camera = map.camera();
     adapter.set_current_lat(camera.lat as f32);
     adapter.set_current_lon(camera.lon as f32);
     adapter.set_current_zoom(camera.zoom as f32);
     adapter.set_current_bearing(camera.bearing as f32);
     adapter.set_current_pitch(camera.pitch as f32);
+    adapter.set_style_loaded(map.style_loaded());
+    adapter.set_map_idle(map.map_idle());
 }
 
-fn push_frame(ui: &MapWindow, map: &mut MapLibre) {
-    let image = map.read_still_image();
-    let img_buffer = image.as_image();
-    let img = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-        img_buffer.as_raw(),
-        img_buffer.width(),
-        img_buffer.height(),
-    );
-    ui.global::<MMapAdapter>()
-        .set_frame(slint::Image::from_rgba8(img));
+#[cfg_attr(not(shared_frames), allow(unused_variables))]
+fn frame_image(map: &mut MapLibre, frame: Frame) -> Option<slint::Image> {
+    match frame {
+        Frame::Pixels(image) => Some(slint::Image::from_rgba8_premultiplied(
+            slint::SharedPixelBuffer::clone_from_slice(&image.rgba, image.width, image.height),
+        )),
+        // Already on the GPU the window draws with.
+        #[cfg(shared_frames)]
+        Frame::Shared(shared) => map.show_shared(shared),
+    }
 }
 
 /// Initialize UI callbacks and map interactions
@@ -41,9 +107,7 @@ pub fn init(ui: &MapWindow, map: &Rc<RefCell<MapLibre>>) {
         let ui_handle = ui_handle.clone();
         move || {
             if let (Some(map), Some(ui)) = (map.upgrade(), ui_handle.upgrade()) {
-                let mut map = map.borrow_mut();
-                map.resize(ui.get_map_size());
-                map.mark_dirty();
+                map.borrow_mut().resize(ui.get_map_size());
             }
         }
     });
@@ -52,18 +116,8 @@ pub fn init(ui: &MapWindow, map: &Rc<RefCell<MapLibre>>) {
         let map = Rc::downgrade(map);
         let ui_handle = ui_handle.clone();
         move || {
-            if let Some(map) = map.upgrade() {
-                let mut map = map.borrow_mut();
-                map.render_once();
-                if map.take_frame_updated() {
-                    if let Some(ui) = ui_handle.upgrade() {
-                        push_frame(&ui, &mut map);
-                        push_camera_state(&ui, map.camera());
-                        ui.global::<MMapAdapter>()
-                            .set_style_loaded(map.style_loaded());
-                        ui.global::<MMapAdapter>().set_map_idle(map.map_idle());
-                    }
-                }
+            if let (Some(map), Some(ui)) = (map.upgrade(), ui_handle.upgrade()) {
+                push_state(&ui, &mut map.borrow_mut());
             }
         }
     });
@@ -117,8 +171,7 @@ pub fn init(ui: &MapWindow, map: &Rc<RefCell<MapLibre>>) {
         let map = Rc::downgrade(map);
         move |style_url: slint::SharedString| {
             if let Some(map) = map.upgrade() {
-                let mut map = map.borrow_mut();
-                map.load_style(&style_url);
+                map.borrow_mut().load_style(&style_url);
             }
         }
     });
@@ -129,6 +182,15 @@ pub fn init(ui: &MapWindow, map: &Rc<RefCell<MapLibre>>) {
             if let Some(map) = map.upgrade() {
                 map.borrow_mut()
                     .fly_to(f64::from(lat), f64::from(lon), f64::from(zoom));
+            }
+        }
+    });
+
+    ui.global::<MMapAdapter>().on_request_zoom_change({
+        let map = Rc::downgrade(map);
+        move |zoom: f32| {
+            if let Some(map) = map.upgrade() {
+                map.borrow_mut().set_zoom(f64::from(zoom));
             }
         }
     });

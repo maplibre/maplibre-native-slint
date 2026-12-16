@@ -286,15 +286,15 @@ impl MapLibre {
             &self.bridge,
             window,
             move |gpu| inbox.send(Command::Gpu(gpu)),
-            // By now Slint has reconfigured the surface for the new size.
+            // By now Slint has done any reconfiguring this draw needed.
             move || drawn.resume(),
         );
     }
 
     /// Keeps the map off the shared device, from when the window starts to
-    /// resize until Slint has drawn it at its new size.
+    /// resize or draw until Slint has drawn it.
     #[cfg(shared_frames)]
-    pub fn pause_for_resize(&self) -> impl Fn() + 'static {
+    pub fn pause_for_window(&self) -> impl Fn() + 'static {
         let inbox = Arc::clone(&self.inbox);
         move || inbox.pause()
     }
@@ -435,14 +435,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What reaches the render thread: the UI's commands, and wakes from the map
 /// for work it has finished on its own threads.
 ///
-/// It also keeps the map off the window's device while the window resizes; see
-/// `window::on_resize`.
+/// It also keeps the map off the window's device while the window resizes or
+/// draws; see `window::before_reconfigure`.
 #[derive(Default)]
 struct Inbox {
     state: Mutex<InboxState>,
     changed: Condvar,
-    /// The window is resizing: the map draws nothing until Slint has drawn
-    /// the window at its new size.
+    /// The window is resizing or drawing: the map draws nothing until Slint
+    /// has drawn the window.
     paused: AtomicBool,
     /// Held while the map draws, so a pause can wait for a frame under way.
     drawing: Mutex<()>,

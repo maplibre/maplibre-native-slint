@@ -50,19 +50,25 @@ pub fn select_renderer() -> Result<bool, slint::PlatformError> {
     Ok(false)
 }
 
-/// Calls `pause` whenever the window is about to change size. wgpu waits for
-/// the device to go idle before it reconfigures a surface, and fails, which
-/// panics in Slint, if another thread submits work meanwhile.
+/// Calls `pause` whenever Slint may be about to reconfigure the window's
+/// surface. wgpu waits for the device to go idle before it does that, and
+/// fails, which panics in Slint, if another thread submits work meanwhile.
+///
+/// Resize events alone are not enough. Slint also reconfigures while drawing,
+/// when the surface turns out to be out of date, and on X11 the window has its
+/// new size before the event for it arrives. So this pauses for every draw.
 ///
 /// Slint keeps a single winit event filter per window, and this takes it.
 #[cfg(shared_frames)]
-pub fn on_resize(window: &slint::Window, pause: impl Fn() + 'static) {
+pub fn before_reconfigure(window: &slint::Window, pause: impl Fn() + 'static) {
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
     window.on_winit_window_event(move |_window, event| {
         if matches!(
             event,
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::RedrawRequested
         ) {
             pause();
         }

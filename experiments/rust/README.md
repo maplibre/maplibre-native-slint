@@ -95,7 +95,9 @@ Three things about sharing are easy to break:
 - Slint asks wgpu for WebGL2's limits by default. The map's shaders need more,
   so `src/window.rs` asks for WebGPU's defaults.
 - The map must not submit work while wgpu reconfigures the window's surface, or
-  Slint panics. It is paused from the window's resize event until the next draw.
+  Slint panics. That happens on a resize, but also in any draw that finds the
+  surface out of date, as on X11. So the map is paused from each resize or
+  redraw event until Slint has drawn the window.
 - A texture goes back to the map only once the GPU has finished the draws that
   sampled it.
 

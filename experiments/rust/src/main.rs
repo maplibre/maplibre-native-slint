@@ -1,4 +1,5 @@
 mod maplibre;
+mod window;
 
 slint::include_modules!();
 
@@ -11,21 +12,24 @@ fn setup_styles(ui: &MapWindow) {
         "https://demotiles.maplibre.org/style.json".into(),
         "https://tile.openstreetmap.jp/styles/osm-bright/style.json".into(),
     ];
-    if let Ok(env) = std::env::var("MAPLIBRE_STYLE_URL") {
-        let env = env.trim().to_string();
-        if !env.is_empty() && !urls.iter().any(|u| u.as_str() == env) {
-            urls.insert(0, env.into());
-        }
+    if let Some(env) = maplibre::style_url_override()
+        && !urls.iter().any(|u| u.as_str() == env)
+    {
+        urls.insert(0, env.into());
     }
     ui.set_style_urls(ModelRc::new(VecModel::from(urls)));
 }
 
-fn main() {
-    let ui = MapWindow::new().unwrap();
-    let map = maplibre::create_map(ui.get_map_size());
+fn main() -> Result<(), slint::PlatformError> {
+    // Before any window exists: it decides what the window is drawn with.
+    let share = window::select_renderer()?;
+    let ui = MapWindow::new()?;
+    let map = maplibre::create_map(&ui, share);
 
     maplibre::init(&ui, &map);
     setup_styles(&ui);
 
-    ui.run().unwrap();
+    ui.run()
+    // Dropping the map waits for its render thread, which is what lets the
+    // tile cache close properly.
 }

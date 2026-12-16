@@ -4,6 +4,10 @@ This repository has two ways of getting a MapLibre frame onto a Slint surface.
 They are separate build targets and they do not share code. Which one you can
 use is decided by a constraint in Slint, so that comes first.
 
+This page is about the C++ path. The Rust experiment has a third way, described
+in [`experiments/rust/README.md`](../experiments/rust/README.md#how-a-frame-reaches-the-window):
+Slint's Rust API also takes wgpu textures, which its C++ API does not.
+
 ## What Slint can accept
 
 Slint's C++ `Image` takes a borrowed GPU texture through exactly one entry
@@ -102,9 +106,12 @@ Reusable Slint component with the C++ backend:
 
 Reusable Slint component with the Rust backend, under `experiments/rust`:
 
-- Linux x86_64: experimental. The best place to validate the Rust path.
-- Windows x64 and macOS Apple Silicon: not practical, blocked by
-  `maplibre-native-rs` maturity.
+- macOS Apple Silicon: experimental. Run on Metal, with frames shared and read
+  back.
+- Linux: experimental. Run on X11 in an arm64 container with Mesa's software
+  Vulkan, with frames shared and read back. Not yet run on a real GPU, on
+  Wayland or on x86_64.
+- Windows x64: untested. Frames are read back there.
 
 This is why the C++ backend remains the canonical reference implementation here.
 

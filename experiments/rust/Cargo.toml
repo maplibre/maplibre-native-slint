@@ -2,23 +2,30 @@
 name = "maplibre_native_slint"
 version = "0.1.0"
 edition = "2024"
+# mln-rs needs 1.98 or later.
+rust-version = "1.98"
 
 [features]
-metal = ["maplibre_native/metal"]
-opengl = ["maplibre_native/opengl"]
-vulkan = ["maplibre_native/vulkan"]
 # Enable Slint's linuxkms backend (libseat-free variant) for console /
 # embedded Linux KMS targets (no X11/Wayland).
 linuxkms-noseat = ["slint/backend-linuxkms-noseat"]
 
 [dependencies]
-slint = "1.16"
+slint = "1.19.1"
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-maplibre_native = { version = "0.9.1", features = ["glx"] }
+# Only the wgpu backend: it can draw on the very device Slint draws the
+# window with, so a frame reaches the screen without leaving the GPU. Where the
+# window is not drawn with wgpu, the map draws on a wgpu device of its own and
+# is read back. wgpu picks Metal, Vulkan or OpenGL itself, so nothing here
+# chooses a graphics API.
+mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "mlt", "sqlite-cache"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-maplibre_native = { version = "0.9.1", features = ["metal"] }
+# FemtoVG draws the window through wgpu here, and `unstable-wgpu-30` lets it take
+# the map's frames as wgpu textures. `unstable-winit-030` is for the window's
+# resize events, which the map has to stay off the shared device for. Keep the
+# list of platforms in step with `build.rs`.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030"] }
 
 [build-dependencies]
-slint-build = "1.16"
+slint-build = "1.19.1"

@@ -26,9 +26,8 @@ disagree with this file, they win.
 ## Invariants
 
 - A green `cargo test` is not evidence that anything rendered. The renderer
-  tests in `experiments/rust/tests/` skip themselves unless both
-  `MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS=1` and a display are set, and CI
-  sets neither.
+  tests in `experiments/rust/` skip themselves unless
+  `MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS=1` is set, and CI does not set it.
 - Passing renderer tests are not evidence either. They exercise MapLibre on its
   own, and some failures need the toolkit's renderer live in the same process.
   Only running the app reaches those. A graphics change is verified by running

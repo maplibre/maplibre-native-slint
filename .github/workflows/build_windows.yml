@@ -35,6 +35,10 @@ jobs:
 
     - name: Setup Rust
       uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        # The action defaults to `-D warnings`. All the Rust built here belongs
+        # to dependencies, where a lint new in stable must not fail the build.
+        rustflags: ""
 
     - name: Configure MSVC Environment
       uses: ilammy/msvc-dev-cmd@v1

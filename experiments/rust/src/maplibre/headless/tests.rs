@@ -192,3 +192,85 @@ fn moving_the_camera_cancels_a_fly_to() {
     run_until(&mut map, "the map to settle again", |map, _| map.map_idle());
     assert_eq!(map.camera(), taken_back);
 }
+
+/// Waits for a future that has no executor to run on, as wgpu's do not need
+/// one outside a browser.
+#[cfg(shared_frames)]
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A device whose textures are at most `max_size` pixels a side.
+#[cfg(shared_frames)]
+fn gpu_limited_to(max_size: u32) -> Gpu {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // As `window::select_renderer` asks for.
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .expect("finding an adapter");
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: max_size,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .expect("creating a device");
+    // By default wgpu panics on an error nobody handles, such as a texture
+    // over the limit.
+    device.on_uncaptured_error(Arc::new(|_| {}));
+    Gpu {
+        instance,
+        device,
+        queue,
+    }
+}
+
+#[cfg(shared_frames)]
+#[test]
+fn a_map_that_cannot_share_is_read_back_without_further_input() {
+    if !renderer_tests_enabled() {
+        return;
+    }
+    // Too wide for the shared device, but not for the map's own.
+    let size = (4096, 16);
+    let mut engine = Engine::new(
+        size,
+        flat_style("unshared", "#ff0000"),
+        MapCamera::default(),
+        Arc::default(),
+        Arc::default(),
+    );
+    engine.share = true;
+    // Before the first render, so the map is made with the device known.
+    engine.apply(Command::Gpu(gpu_limited_to(2048)));
+
+    // Nothing else arrives, so the engine has to come back to it on its own.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        engine.pump();
+        if engine.wants_frame()
+            && let Some(delivery) = engine.render()
+        {
+            let Frame::Pixels(pixels) = delivery.frame else {
+                panic!("the frame was shared");
+            };
+            assert_eq!((pixels.width, pixels.height), size);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    panic!("nothing was drawn after sharing failed");
+}

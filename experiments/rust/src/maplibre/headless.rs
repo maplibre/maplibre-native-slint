@@ -809,6 +809,11 @@ impl Engine {
             self.dirty = false;
             return None;
         }
+        // Sharing failed and took the map with it. `dirty` stays set, so the
+        // next pass makes a map that is read back.
+        if self.map.is_none() {
+            return None;
+        }
 
         // Only on a change: a camera update is drawn, so sending one every
         // time would keep the map drawing forever.

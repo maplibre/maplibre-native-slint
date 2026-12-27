@@ -80,6 +80,8 @@ impl slint::winit_030::CustomApplicationHandler for LoopWatcher {
         _event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
         _cause: slint::winit_030::winit::event::StartCause,
     ) -> slint::winit_030::EventResult {
+        crate::trace::count("ui.loop.new_events");
+        let _s = crate::trace::span("ui.loop.pause_new_events");
         GATE.with(|gate| {
             if let Some(gate) = gate.get() {
                 (gate.pause)();
@@ -92,6 +94,7 @@ impl slint::winit_030::CustomApplicationHandler for LoopWatcher {
         &mut self,
         _event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
     ) -> slint::winit_030::EventResult {
+        crate::trace::count("ui.loop.about_to_wait");
         GATE.with(|gate| {
             if let Some(gate) = gate.get() {
                 (gate.resume)();
@@ -141,6 +144,8 @@ pub fn before_reconfigure(
                 | WindowEvent::ScaleFactorChanged { .. }
                 | WindowEvent::RedrawRequested
         ) {
+            crate::trace::count("ui.event.pause_reconfigure");
+            let _s = crate::trace::span("ui.event.pause");
             pause();
         }
         EventResult::Propagate

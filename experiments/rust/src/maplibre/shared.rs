@@ -34,6 +34,7 @@ pub struct SharedFrame {
     texture: wgpu::Texture,
     /// Hands the slot back to the map.
     release: Option<Box<dyn FnOnce() + Send>>,
+    acquired_at: Option<std::time::Instant>,
 }
 
 impl SharedFrame {
@@ -41,6 +42,7 @@ impl SharedFrame {
         Self {
             texture,
             release: Some(Box::new(release)),
+            acquired_at: crate::trace::now(),
         }
     }
 }
@@ -49,6 +51,7 @@ impl Drop for SharedFrame {
     /// Hands the slot back. A frame is only dropped once nothing the GPU still
     /// has to do reads it.
     fn drop(&mut self) {
+        crate::trace::record_since("e2e.shared_frame_hold", self.acquired_at.take());
         if let Some(release) = self.release.take() {
             release();
         }
@@ -123,7 +126,11 @@ impl Bridge {
                     });
                 }
             }
-            slint::RenderingState::AfterRendering => self.retire(),
+            slint::RenderingState::AfterRendering => {
+                crate::trace::count("ui.after_rendering");
+                let _s = crate::trace::span("ui.retire");
+                self.retire();
+            }
             slint::RenderingState::RenderingTeardown => {
                 self.retire();
                 self.consumer = None;
@@ -145,9 +152,11 @@ impl Bridge {
             return;
         }
         let frames = std::mem::take(&mut self.retiring);
+        crate::trace::count_by("ui.retire.frames", frames.len() as u64);
         match &self.consumer {
             Some(consumer) => {
                 consumer.queue.on_submitted_work_done(move || drop(frames));
+                let _s = crate::trace::span("ui.retire.device_poll");
                 let _ = consumer.device.poll(wgpu::PollType::Poll);
             }
             // No device, so nothing can be sampling them.
@@ -163,6 +172,7 @@ impl Bridge {
 
     /// Puts a frame on screen, returning the image to show.
     pub fn show(&mut self, frame: SharedFrame) -> Option<slint::Image> {
+        let _s = crate::trace::span("ui.show_shared");
         self.consumer.as_ref()?;
         let image = match slint::Image::try_from(frame.texture.clone()) {
             Ok(image) => image,

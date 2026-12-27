@@ -1,5 +1,6 @@
 mod maplibre;
 mod stress;
+mod trace;
 mod window;
 
 use std::process::ExitCode;
@@ -24,6 +25,7 @@ fn setup_styles(ui: &MapWindow) {
 }
 
 fn main() -> Result<ExitCode, slint::PlatformError> {
+    trace::init();
     let stress = match stress::requested() {
         Ok(stress) => stress,
         Err(error) => {
@@ -41,8 +43,14 @@ fn main() -> Result<ExitCode, slint::PlatformError> {
 
     let stress = stress.map(|duration| stress::Stress::start(&ui, duration));
 
-    ui.run()?;
-    Ok(stress.map_or(ExitCode::SUCCESS, |stress| stress.exit_code()))
+    let run_result = ui.run();
+    let code = stress.map_or(ExitCode::SUCCESS, |stress| stress.exit_code());
     // Dropping the map waits for its render thread, which is what lets the
-    // tile cache close properly.
+    // tile cache close properly and flushes render-thread trace spans before
+    // printing the summary.
+    drop(map);
+    drop(ui);
+    trace::finish();
+    run_result?;
+    Ok(code)
 }

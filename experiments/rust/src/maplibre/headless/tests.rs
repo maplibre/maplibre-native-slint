@@ -115,8 +115,9 @@ fn run_until(
 }
 
 fn is_flat(pixels: &Pixels, rgb: [u8; 3]) -> bool {
-    pixels.rgba.len() == (pixels.width * pixels.height * 4) as usize
-        && pixels.rgba.chunks_exact(4).all(|px| px[..3] == rgb)
+    let bytes = pixels.as_bytes();
+    bytes.len() == (pixels.width() * pixels.height() * 4) as usize
+        && bytes.chunks_exact(4).all(|px| px[..3] == rgb)
 }
 
 #[test]
@@ -150,7 +151,7 @@ fn a_resize_reaches_the_frames() {
     });
     run_until(&mut map, "the new size", |_, frame| {
         frame.is_some_and(|frame| {
-            (frame.width, frame.height) == (120, 80) && is_flat(frame, [0, 255, 0])
+            (frame.width(), frame.height()) == (120, 80) && is_flat(frame, [0, 255, 0])
         })
     });
 }
@@ -215,6 +216,43 @@ fn a_retry_waits_longer_after_each_failure_and_starts_over_on_success() {
     assert!(retry.due(start));
     retry.failed(start);
     assert_eq!(retry.at, Some(start + Retry::FIRST));
+}
+
+#[test]
+fn pending_frame_and_pacing_hold_back_extra_renders() {
+    let mut engine = engine((64, 48), "file:///unused.json".to_owned());
+    assert!(engine.wants_frame());
+
+    // A frame sitting in the channel stops the render thread from drawing
+    // another until the UI takes it.
+    engine.inbox.mark_frame_sent();
+    assert!(!engine.wants_frame());
+    engine.inbox.frame_taken();
+    assert!(engine.wants_frame());
+
+    // Immediately after sending a frame, pacing holds back the next frame
+    // until `FRAME_INTERVAL` has elapsed.
+    let now = Instant::now();
+    engine.last_sent = Some(now);
+    assert!(engine.paced_until(now).is_some());
+    assert!(engine.paced_until(now + FRAME_INTERVAL).is_none());
+}
+
+#[cfg(shared_frames)]
+#[test]
+fn resume_wakes_only_when_render_hit_pause() {
+    let inbox = Inbox::default();
+    // Pausing and resuming while the render thread never checked `paused`
+    // does not set `woken`.
+    inbox.pause();
+    inbox.resume();
+    assert!(!lock(&inbox.state).woken);
+
+    // Once the render thread checks `is_paused_for_render`, `resume` wakes it.
+    inbox.pause();
+    assert!(inbox.is_paused_for_render());
+    inbox.resume();
+    assert!(lock(&inbox.state).woken);
 }
 
 /// Runs the engine as the render thread does, with no command arriving, until
@@ -322,7 +360,7 @@ fn a_map_that_cannot_share_is_read_back_until_it_can() {
     run_engine_until(
         &mut engine,
         "a frame read back",
-        |frame| matches!(frame, Frame::Pixels(pixels) if (pixels.width, pixels.height) == (4096, 16)),
+        |frame| matches!(frame, Frame::Pixels(pixels) if (pixels.width(), pixels.height()) == (4096, 16)),
     );
 
     // The map is kept meanwhile, so its style does not load again.

@@ -78,6 +78,7 @@ Debug builds draw the map slowly. Use a release build to judge how it runs.
 | `MAPLIBRE_FLY_MS` | Duration of a fly-to, in milliseconds. By default it depends on the distance |
 | `MAPLIBRE_READBACK` | Set to read frames back instead of sharing them with the window |
 | `MAPLIBRE_STRESS` | Seconds to resize the window during fly-tos for, then exit. See [Testing](#testing) |
+| `MAPLIBRE_TRACE` | Set to `1` to print a performance trace summary on exit, or a `.json` path to also write a Chrome Trace file |
 | `SLINT_BACKEND` | Slint's own override. Frames are read back when it is set |
 
 ## How a frame reaches the window

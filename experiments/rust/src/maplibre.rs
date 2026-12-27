@@ -75,11 +75,28 @@ pub fn create_map(ui: &MapWindow, share: bool) -> Rc<RefCell<MapLibre>> {
 
 /// Publishes the newest frame, the camera and the map's state to the UI.
 fn push_state(ui: &MapWindow, map: &mut MapLibre) {
+    let _span = crate::trace::span("ui.push_state");
+    crate::trace::count("ui.tick.total");
     let adapter = ui.global::<MMapAdapter>();
-    if let Some(image) = map.take_frame().and_then(|frame| frame_image(map, frame)) {
-        adapter.set_frame(image);
+    let frame = {
+        let _s = crate::trace::span("ui.take_frame");
+        map.take_frame()
+    };
+    if let Some(frame) = frame {
+        crate::trace::count("ui.tick.with_frame");
+        let image = {
+            let _s = crate::trace::span("ui.frame_image");
+            frame_image(map, frame)
+        };
+        if let Some(image) = image {
+            let _s = crate::trace::span("ui.set_frame");
+            adapter.set_frame(image);
+        }
+    } else {
+        crate::trace::count("ui.tick.empty");
     }
 
+    let _s = crate::trace::span("ui.set_props");
     let camera = map.camera();
     adapter.set_current_lat(camera.lat as f32);
     adapter.set_current_lon(camera.lon as f32);
@@ -93,9 +110,7 @@ fn push_state(ui: &MapWindow, map: &mut MapLibre) {
 #[cfg_attr(not(shared_frames), allow(unused_variables))]
 fn frame_image(map: &mut MapLibre, frame: Frame) -> Option<slint::Image> {
     match frame {
-        Frame::Pixels(image) => Some(slint::Image::from_rgba8_premultiplied(
-            slint::SharedPixelBuffer::clone_from_slice(&image.rgba, image.width, image.height),
-        )),
+        Frame::Pixels(buffer) => Some(slint::Image::from_rgba8_premultiplied(buffer)),
         // Already on the GPU the window draws with.
         #[cfg(shared_frames)]
         Frame::Shared(shared) => map.show_shared(shared),

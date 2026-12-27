@@ -56,6 +56,11 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// back while every texture of the ring is held.
 const STALL_POLL: Duration = Duration::from_millis(1);
 
+/// Minimum interval between consecutive frames, so continuous animations do
+/// not spin the render thread far past the display refresh rate or exhaust the
+/// shared texture ring.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
 /// When to try again something that failed for want of a resource, such as GPU
 /// memory, which may come back without anything telling the map. Waits longer
 /// after each failure in a row.
@@ -186,12 +191,9 @@ impl CameraController {
     }
 }
 
-/// A frame read back from the GPU, as premultiplied RGBA.
-pub struct Pixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+/// A frame read back from the GPU, as premultiplied RGBA ready for Slint
+/// without a second copy on the UI thread.
+pub type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
 
 /// A rendered map image.
 pub enum Frame {
@@ -209,6 +211,7 @@ struct Delivery {
     camera: Option<MapCamera>,
     /// The latest fly-to the render thread had taken on when it drew this.
     flight: u64,
+    rendered_at: Option<Instant>,
 }
 
 enum Command {
@@ -281,6 +284,7 @@ impl MapLibre {
                 let inbox = Arc::clone(&inbox);
                 let status = Arc::clone(&status);
                 move || {
+                    crate::trace::register_thread("maplibre-render");
                     let mut engine = Engine::new(size, style_url, camera, inbox, status);
                     engine.share = share;
                     render_loop(engine, &frame_tx, &on_frame);
@@ -344,7 +348,20 @@ impl MapLibre {
 
     /// Takes the newest finished frame, if there is one since the last call.
     pub fn take_frame(&mut self) -> Option<Frame> {
-        let delivery = self.frames.try_iter().last()?;
+        let mut latest = None;
+        let mut skipped = 0u64;
+        for delivery in self.frames.try_iter() {
+            if latest.is_some() {
+                skipped += 1;
+            }
+            latest = Some(delivery);
+        }
+        if skipped > 0 {
+            crate::trace::count_by("ui.take_frame.skipped", skipped);
+        }
+        let delivery = latest?;
+        self.inbox.frame_taken();
+        crate::trace::record_since("e2e.delivery_latency", delivery.rendered_at);
         // While the map is flying it owns the camera, so follow it. A frame
         // drawn before the latest command reached the render thread still
         // carries the flight before it, and its camera is out of date.
@@ -480,6 +497,13 @@ struct Inbox {
     /// Slint may be about to reconfigure the window's surface: the map draws
     /// nothing until it no longer is.
     paused: AtomicBool,
+    /// Set by the render thread when it actually hits a pause, so `resume`
+    /// only wakes it when a draw was held back.
+    #[cfg(shared_frames)]
+    wake_on_resume: AtomicBool,
+    /// A finished frame is sitting in the channel waiting for the UI thread to
+    /// take it, so rendering another would only overwrite or drop it.
+    frame_pending: AtomicBool,
     /// Held while the map draws, so a pause can wait for a frame under way.
     drawing: Mutex<()>,
 }
@@ -513,6 +537,7 @@ impl Inbox {
 
     /// Blocks until something arrives or `deadline` passes.
     fn wait(&self, deadline: Instant) {
+        let _s = crate::trace::span("render.wait");
         let mut state = lock(&self.state);
         while !state.woken && !state.closed {
             let now = Instant::now();
@@ -539,15 +564,57 @@ impl Inbox {
     #[cfg(shared_frames)]
     fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
+        let start = crate::trace::now();
         drop(lock(&self.drawing));
+        if let Some(start) = start {
+            let end = Instant::now();
+            crate::trace::record_span("ui.inbox.pause_wait", start, end);
+            if end.saturating_duration_since(start) >= Duration::from_micros(100) {
+                crate::trace::count("ui.inbox.pause_contended");
+            }
+        }
     }
 
-    /// Lets the map draw again after a pause.
+    /// Lets the map draw again after a pause, waking the render thread only if
+    /// it actually tried to render while paused.
     #[cfg(shared_frames)]
     fn resume(&self) {
-        if self.paused.swap(false, Ordering::SeqCst) {
+        if self.paused.swap(false, Ordering::SeqCst)
+            && self.wake_on_resume.swap(false, Ordering::SeqCst)
+        {
             self.wake();
         }
+    }
+
+    /// Returns whether the map is paused; if so, asks `resume` to wake the
+    /// render thread once the pause ends.
+    fn is_paused_for_render(&self) -> bool {
+        if !self.paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(shared_frames)]
+        {
+            self.wake_on_resume.store(true, Ordering::SeqCst);
+            if !self.paused.load(Ordering::SeqCst) {
+                self.wake_on_resume.store(false, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn mark_frame_sent(&self) {
+        self.frame_pending.store(true, Ordering::Release);
+    }
+
+    fn frame_taken(&self) {
+        if self.frame_pending.swap(false, Ordering::AcqRel) {
+            self.wake();
+        }
+    }
+
+    fn frame_pending(&self) -> bool {
+        self.frame_pending.load(Ordering::Acquire)
     }
 
     fn paused(&self) -> bool {
@@ -556,8 +623,16 @@ impl Inbox {
 
     /// Leave to use the device, held until dropped, or `None` while paused.
     fn draw(&self) -> Option<MutexGuard<'_, ()>> {
-        let guard = lock(&self.drawing);
-        (!self.paused()).then_some(guard)
+        let guard = {
+            let _s = crate::trace::span("render.draw_lock_wait");
+            lock(&self.drawing)
+        };
+        if self.is_paused_for_render() {
+            crate::trace::count("render.draw_paused");
+            None
+        } else {
+            Some(guard)
+        }
     }
 }
 
@@ -603,14 +678,23 @@ impl Ring {
         // thread, so these take none of the window's.
         let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let textures: Vec<_> = (0..RING_DEPTH)
-            .map(|_| gpu.device.create_texture(&descriptor))
-            .collect();
-        let validation = pollster::block_on(validation.pop());
-        let memory = pollster::block_on(memory.pop());
+        let textures: Vec<_> = {
+            let _s = crate::trace::span("render.ring_create_textures");
+            (0..RING_DEPTH)
+                .map(|_| gpu.device.create_texture(&descriptor))
+                .collect()
+        };
+        let (validation, memory) = {
+            let _s = crate::trace::span("render.ring_error_scope_pop");
+            (
+                pollster::block_on(validation.pop()),
+                pollster::block_on(memory.pop()),
+            )
+        };
         if let Some(error) = memory.or(validation) {
             return Err(error.to_string());
         }
+        crate::trace::count("render.ring.created");
         let borrowed = BorrowedRing::webgpu(mln_rs::mln_webgpu::BorrowedTextures {
             textures: textures.clone(),
             size: mln_rs::mln_gfx::Size::new(width, height),
@@ -657,6 +741,8 @@ struct Engine {
     /// Every texture of the ring is held by the UI, so there is nowhere to
     /// draw until one comes back.
     stalled: bool,
+    /// When the last frame was delivered to the UI, for frame pacing.
+    last_sent: Option<Instant>,
     /// Render into a ring on the window's device once it is known, rather
     /// than reading frames back.
     #[cfg_attr(not(shared_frames), allow(dead_code))]
@@ -696,6 +782,7 @@ impl Engine {
             dirty: true,
             animating: false,
             stalled: false,
+            last_sent: None,
             share: false,
             map_retry: Retry::default(),
             #[cfg(shared_frames)]
@@ -780,30 +867,59 @@ impl Engine {
         }
     }
 
-    /// Whether another frame is worth rendering.
-    fn wants_frame(&self) -> bool {
-        if self.stalled || self.inbox.paused() {
-            return false;
-        }
+    /// Whether the map has something new to render right now, ignoring
+    /// backpressure and frame pacing.
+    fn has_work(&self, now: Instant) -> bool {
         if self.map.is_none() {
-            return self.map_retry.due(Instant::now());
+            return self.map_retry.due(now);
         }
         self.dirty
             || self.animating
             || self.share_due()
             || self.map.as_ref().is_some_and(|map| {
-                map.has_pending_update() || map.repaint_at().is_some_and(|at| at <= Instant::now())
+                map.has_pending_update() || map.repaint_at().is_some_and(|at| at <= now)
             })
+    }
+
+    /// If frame pacing is holding back the next frame, returns when it may
+    /// proceed.
+    fn paced_until(&self, now: Instant) -> Option<Instant> {
+        let last = self.last_sent?;
+        let deadline = last + FRAME_INTERVAL;
+        (now < deadline).then_some(deadline)
+    }
+
+    /// Whether another frame is worth rendering.
+    fn wants_frame(&self) -> bool {
+        if self.stalled || self.inbox.frame_pending() {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.has_work(now) || self.paced_until(now).is_some() {
+            return false;
+        }
+        !self.inbox.is_paused_for_render()
     }
 
     /// When the render thread has to look again with nothing arriving.
     fn next_deadline(&self) -> Instant {
+        let now = Instant::now();
         if self.stalled {
-            return Instant::now() + STALL_POLL;
+            return now + STALL_POLL;
         }
-        let idle = Instant::now() + IDLE_TICK;
-        // A pause ends with a wake, so a repaint that is due does not have to
-        // be watched for meanwhile.
+        let idle = now + IDLE_TICK;
+        // A pending channel frame ends with a wake from `take_frame`, so no
+        // shorter deadline is needed meanwhile.
+        if self.inbox.frame_pending() {
+            return idle;
+        }
+        if self.has_work(now)
+            && let Some(at) = self.paced_until(now)
+        {
+            return at.min(idle);
+        }
+        // If `wants_frame` was blocked only by `paused`, `wake_on_resume` is
+        // armed and `resume` will wake us immediately.
         if self.inbox.paused() {
             return idle;
         }
@@ -816,6 +932,7 @@ impl Engine {
     /// Takes in what the map has done on its own since the last pass: the
     /// style loading, a flight landing, everything having settled.
     fn pump(&mut self) {
+        let _s = crate::trace::span("render.pump");
         #[cfg(shared_frames)]
         if self.stalled
             && let Some(gpu) = &self.gpu
@@ -823,10 +940,15 @@ impl Engine {
             // The UI hands a frame back from a callback that runs when the
             // device is polled, and it polls only when it draws, which it may
             // be waiting on the map for. Polling here breaks that tie.
+            crate::trace::count("render.stall_poll");
+            let _s = crate::trace::span("render.stall_poll");
             let _ = gpu.device.poll(wgpu::PollType::Poll);
         }
         let Some(map) = &mut self.map else { return };
-        map.process_events();
+        {
+            let _s = crate::trace::span("render.process_events");
+            map.process_events();
+        }
         for event in map.drain_events() {
             match event {
                 MapEvent::StyleLoaded => self.status.style_loaded.store(true, Ordering::Relaxed),
@@ -859,14 +981,19 @@ impl Engine {
     fn render(&mut self) -> Option<Delivery> {
         let inbox = Arc::clone(&self.inbox);
         let _drawing = inbox.draw()?;
-        if !self.prepare() {
-            return None;
+        let _render_span = crate::trace::span("render.total");
+        {
+            let _s = crate::trace::span("render.prepare");
+            if !self.prepare() {
+                return None;
+            }
         }
 
         // Only on a change: a camera update is drawn, so sending one every
         // time would keep the map drawing forever.
         let forced = std::mem::take(&mut self.dirty);
         if forced {
+            let _s = crate::trace::span("render.sync_camera");
             self.sync_camera();
         }
         let mode = if forced {
@@ -875,16 +1002,22 @@ impl Engine {
             DemandMode::IfChanged
         };
         self.animating = false;
-        let result = match self.map.as_mut()?.render(mode) {
-            Ok(result) => result,
-            Err(error) => {
-                eprintln!("rendering a frame failed: {error}");
-                return None;
+        let result = {
+            let _s = crate::trace::span("render.mln_render");
+            match self.map.as_mut()?.render(mode) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("rendering a frame failed: {error}");
+                    return None;
+                }
             }
         };
         match result.disposition {
-            FrameDisposition::Rendered => {}
+            FrameDisposition::Rendered => {
+                crate::trace::count("render.disposition.rendered");
+            }
             FrameDisposition::TargetNotReady => {
+                crate::trace::count("render.disposition.target_not_ready");
                 // Every texture of the ring is on screen or waiting for the
                 // GPU: try again once the UI hands one back.
                 self.stalled = self.sharing();
@@ -892,13 +1025,24 @@ impl Engine {
                 return None;
             }
             FrameDisposition::Failed => {
+                crate::trace::count("render.disposition.failed");
                 eprintln!("the render target failed");
                 return None;
             }
-            FrameDisposition::NoUpdate | FrameDisposition::Superseded => return None,
+            FrameDisposition::NoUpdate => {
+                crate::trace::count("render.disposition.no_update");
+                return None;
+            }
+            FrameDisposition::Superseded => {
+                crate::trace::count("render.disposition.superseded");
+                return None;
+            }
         }
         self.animating = result.needs_repaint;
-        let frame = self.take_rendered()?;
+        let frame = {
+            let _s = crate::trace::span("render.take_rendered");
+            self.take_rendered()?
+        };
 
         // The camera this frame drew, so it matches the picture.
         let report = self.flying.is_some() || std::mem::take(&mut self.report_camera);
@@ -914,6 +1058,7 @@ impl Engine {
             frame,
             camera,
             flight: self.flight,
+            rendered_at: crate::trace::now(),
         })
     }
 
@@ -921,6 +1066,7 @@ impl Engine {
     /// Returns whether there is a map to render.
     fn prepare(&mut self) -> bool {
         if self.map.is_none() {
+            let _s = crate::trace::span("render.create_map");
             if let Err(error) = self.create_map() {
                 eprintln!("creating the map failed: {error}");
                 self.map_retry.failed(Instant::now());
@@ -932,9 +1078,11 @@ impl Engine {
         // window has left is not worth resizing.
         #[cfg(shared_frames)]
         if self.share_due() {
+            let _s = crate::trace::span("render.start_sharing");
             self.start_sharing();
         }
         if self.target_size != self.size {
+            let _s = crate::trace::span("render.resize_target");
             self.resize_target();
         }
         self.map.is_some()
@@ -965,24 +1113,28 @@ impl Engine {
     fn take_rendered(&mut self) -> Option<Frame> {
         #[cfg(shared_frames)]
         if self.sharing() {
+            let _s = crate::trace::span("render.acquire_shared");
             return self.acquire_shared().map(Frame::Shared);
         }
 
-        let image = match self.map.as_mut()?.read_pixels() {
-            Ok(image) => image,
-            Err(error) => {
-                eprintln!("reading the frame back failed: {error}");
-                return None;
+        let image = {
+            let _s = crate::trace::span("render.read_pixels");
+            match self.map.as_mut()?.read_pixels() {
+                Ok(image) => image,
+                Err(error) => {
+                    eprintln!("reading the frame back failed: {error}");
+                    return None;
+                }
             }
         };
+        let _s = crate::trace::span("render.read_pixels_copy");
         let (width, height) = (image.size.width, image.size.height);
         // Slint panics on a buffer that does not match its dimensions.
         let length = width as usize * height as usize * 4;
-        Some(Frame::Pixels(Pixels {
-            width,
-            height,
-            rgba: image.data.get(..length)?.to_vec(),
-        }))
+        let bytes = image.data.get(..length)?;
+        Some(Frame::Pixels(Pixels::clone_from_slice(
+            bytes, width, height,
+        )))
     }
 
     /// Holds the frame just drawn into the ring for the UI, which hands it
@@ -1137,6 +1289,7 @@ impl Engine {
     /// Replaces the ring by one of the current size.
     #[cfg(shared_frames)]
     fn resize_ring(&mut self) -> Result<(), String> {
+        let _s = crate::trace::span("render.resize_ring");
         let (Some(map), Some(ring), Some(gpu)) = (&mut self.map, &mut self.ring, &self.gpu) else {
             return Ok(());
         };
@@ -1225,8 +1378,11 @@ fn render_loop(mut engine: Engine, frames: &SyncSender<Delivery>, on_frame: &dyn
         let Some(commands) = inbox.take() else {
             break;
         };
-        for command in commands {
-            engine.apply(command);
+        {
+            let _s = crate::trace::span("render.apply");
+            for command in commands {
+                engine.apply(command);
+            }
         }
         engine.pump();
         if !engine.wants_frame() {
@@ -1235,11 +1391,18 @@ fn render_loop(mut engine: Engine, frames: &SyncSender<Delivery>, on_frame: &dyn
         let Some(delivery) = engine.render() else {
             continue;
         };
-        // Drop the frame rather than stall if the UI has not taken the last
-        // one yet, but draw again so the newest state always gets there.
+        // Mark the channel busy *before* sending so a concurrent `take_frame`
+        // on the UI thread cannot pop the frame and clear `frame_pending`
+        // before we set it.
+        inbox.mark_frame_sent();
         match frames.try_send(delivery) {
-            Ok(()) => on_frame(),
+            Ok(()) => {
+                crate::trace::count("render.delivery.sent");
+                engine.last_sent = Some(Instant::now());
+                on_frame();
+            }
             Err(error) => {
+                crate::trace::count("render.delivery.dropped_full");
                 let (std::sync::mpsc::TrySendError::Full(dropped)
                 | std::sync::mpsc::TrySendError::Disconnected(dropped)) = error;
                 engine.report_camera |= dropped.camera.is_some();

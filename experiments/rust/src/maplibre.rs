@@ -11,7 +11,7 @@ mod headless;
 mod shared;
 use headless::{Frame, MapCamera, MapLibre};
 
-fn env_value(name: &str) -> Option<String> {
+pub fn env_value(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_owned())

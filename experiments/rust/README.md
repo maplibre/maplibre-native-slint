@@ -77,6 +77,7 @@ Debug builds draw the map slowly. Use a release build to judge how it runs.
 | `MAPLIBRE_LAT`, `MAPLIBRE_LON`, `MAPLIBRE_ZOOM` | Initial camera |
 | `MAPLIBRE_FLY_MS` | Duration of a fly-to, in milliseconds. By default it depends on the distance |
 | `MAPLIBRE_READBACK` | Set to read frames back instead of sharing them with the window |
+| `MAPLIBRE_STRESS` | Seconds to resize the window during fly-tos for, then exit. See [Testing](#testing) |
 | `SLINT_BACKEND` | Slint's own override. Frames are read back when it is set |
 
 ## How a frame reaches the window
@@ -119,6 +120,7 @@ experiments/rust/
 ├── Cargo.toml          # Rust dependencies
 └── src/
     ├── main.rs         # Application entry point
+    ├── stress.rs       # Resizes the window by itself, as a check
     ├── window.rs       # What the window is drawn with, and its resize events
     ├── maplibre.rs     # Wiring between MMapAdapter and the map
     └── maplibre/
@@ -136,6 +138,18 @@ MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS=1 cargo test
 
 They need a graphics device but no display and no network. They read frames
 back, so they say nothing about sharing: run the app for that.
+
+To have the app resize its own window during fly-tos for 30 seconds:
+
+```bash
+MAPLIBRE_STRESS=30 cargo run --release
+MAPLIBRE_STRESS=30 MAPLIBRE_READBACK=1 cargo run --release
+```
+
+It exits with 0 if the map then settles at the size of the window, and with
+another code if it does not or the app crashes. It loads tiles from the network.
+It does not look at what the map shows, and dragging the window's edge can take
+another path, on macOS above all, so try that by hand as well.
 
 ## Troubleshooting
 

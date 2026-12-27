@@ -16,8 +16,8 @@ slint = "1.19.1"
 # Only the wgpu backend: it can draw on the very device Slint draws the
 # window with, so a frame reaches the screen without leaving the GPU. Where the
 # window is not drawn with wgpu, the map draws on a wgpu device of its own and
-# is read back. wgpu picks Metal, Vulkan or OpenGL itself, so nothing here
-# chooses a graphics API.
+# is read back. Nothing here chooses a graphics API: mln-rs lets wgpu pick one,
+# except on Linux, where it asks for Vulkan only.
 mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "mlt", "sqlite-cache"] }
 
 # FemtoVG draws the window through wgpu here, and `unstable-wgpu-30` lets it take

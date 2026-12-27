@@ -108,9 +108,11 @@ Reusable Slint component with the Rust backend, under `experiments/rust`:
 
 - macOS Apple Silicon: experimental. Run on Metal, with frames shared and read
   back.
-- Linux: experimental. Run on X11 in an arm64 container with Mesa's software
-  Vulkan, with frames shared and read back. Not yet run on a real GPU, on
-  Wayland or on x86_64.
+- Linux x86_64: experimental. Run on Vulkan with frames shared, on AMD (RADV)
+  under Wayland and XWayland, and on NVIDIA (proprietary driver) under X11.
+  Reading frames back was run on the NVIDIA one.
+- Linux arm64: experimental. Run on X11 in a container with Mesa's software
+  Vulkan, with frames shared and read back. Not yet run on a real GPU.
 - Windows x64: untested. Frames are read back there.
 
 This is why the C++ backend remains the canonical reference implementation here.

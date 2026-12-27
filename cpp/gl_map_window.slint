@@ -67,6 +67,9 @@ export component MapWindow inherits Window {
                 center-lat: 0;
                 center-lon: 0;
                 zoom: 1;
+                // The texture has the size of the window, or the one asked for
+                // with MAPLIBRE_WIDTH and MAPLIBRE_HEIGHT, not of this view.
+                frame-fit: fill;
             }
         }
 

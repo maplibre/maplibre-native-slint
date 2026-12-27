@@ -56,6 +56,11 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// back while every texture of the ring is held.
 const STALL_POLL: Duration = Duration::from_millis(1);
 
+/// Minimum interval between consecutive frames, so continuous animations do
+/// not spin the render thread far past the display refresh rate or exhaust the
+/// shared texture ring.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
 /// When to try again something that failed for want of a resource, such as GPU
 /// memory, which may come back without anything telling the map. Waits longer
 /// after each failure in a row.
@@ -358,6 +363,7 @@ impl MapLibre {
             crate::trace::count_by("ui.take_frame.skipped", skipped);
         }
         let delivery = latest?;
+        self.inbox.frame_taken();
         crate::trace::record_since("e2e.delivery_latency", delivery.rendered_at);
         // While the map is flying it owns the camera, so follow it. A frame
         // drawn before the latest command reached the render thread still
@@ -494,6 +500,9 @@ struct Inbox {
     /// Slint may be about to reconfigure the window's surface: the map draws
     /// nothing until it no longer is.
     paused: AtomicBool,
+    /// A finished frame is sitting in the channel waiting for the UI thread to
+    /// take it, so rendering another would only overwrite or drop it.
+    frame_pending: AtomicBool,
     /// Held while the map draws, so a pause can wait for a frame under way.
     drawing: Mutex<()>,
 }
@@ -571,6 +580,20 @@ impl Inbox {
         if self.paused.swap(false, Ordering::SeqCst) {
             self.wake();
         }
+    }
+
+    fn mark_frame_sent(&self) {
+        self.frame_pending.store(true, Ordering::Release);
+    }
+
+    fn frame_taken(&self) {
+        if self.frame_pending.swap(false, Ordering::AcqRel) {
+            self.wake();
+        }
+    }
+
+    fn frame_pending(&self) -> bool {
+        self.frame_pending.load(Ordering::Acquire)
     }
 
     fn paused(&self) -> bool {
@@ -697,6 +720,8 @@ struct Engine {
     /// Every texture of the ring is held by the UI, so there is nowhere to
     /// draw until one comes back.
     stalled: bool,
+    /// When the last frame was delivered to the UI, for frame pacing.
+    last_sent: Option<Instant>,
     /// Render into a ring on the window's device once it is known, rather
     /// than reading frames back.
     #[cfg_attr(not(shared_frames), allow(dead_code))]
@@ -736,6 +761,7 @@ impl Engine {
             dirty: true,
             animating: false,
             stalled: false,
+            last_sent: None,
             share: false,
             map_retry: Retry::default(),
             #[cfg(shared_frames)]
@@ -820,32 +846,56 @@ impl Engine {
         }
     }
 
-    /// Whether another frame is worth rendering.
-    fn wants_frame(&self) -> bool {
-        if self.stalled || self.inbox.paused() {
-            return false;
-        }
+    /// Whether the map has something new to render right now, ignoring
+    /// backpressure and frame pacing.
+    fn has_work(&self, now: Instant) -> bool {
         if self.map.is_none() {
-            return self.map_retry.due(Instant::now());
+            return self.map_retry.due(now);
         }
         self.dirty
             || self.animating
             || self.share_due()
             || self.map.as_ref().is_some_and(|map| {
-                map.has_pending_update() || map.repaint_at().is_some_and(|at| at <= Instant::now())
+                map.has_pending_update() || map.repaint_at().is_some_and(|at| at <= now)
             })
+    }
+
+    /// If frame pacing is holding back the next frame, returns when it may
+    /// proceed.
+    fn paced_until(&self, now: Instant) -> Option<Instant> {
+        let last = self.last_sent?;
+        let deadline = last + FRAME_INTERVAL;
+        (now < deadline).then_some(deadline)
+    }
+
+    /// Whether another frame is worth rendering.
+    fn wants_frame(&self) -> bool {
+        if self.stalled || self.inbox.paused() || self.inbox.frame_pending() {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.has_work(now) {
+            return false;
+        }
+        self.paced_until(now).is_none()
     }
 
     /// When the render thread has to look again with nothing arriving.
     fn next_deadline(&self) -> Instant {
+        let now = Instant::now();
         if self.stalled {
-            return Instant::now() + STALL_POLL;
+            return now + STALL_POLL;
         }
-        let idle = Instant::now() + IDLE_TICK;
-        // A pause ends with a wake, so a repaint that is due does not have to
-        // be watched for meanwhile.
-        if self.inbox.paused() {
+        let idle = now + IDLE_TICK;
+        // A pause or pending channel frame ends with a wake, so a repaint that
+        // is due does not have to be watched for meanwhile.
+        if self.inbox.paused() || self.inbox.frame_pending() {
             return idle;
+        }
+        if self.has_work(now)
+            && let Some(at) = self.paced_until(now)
+        {
+            return at.min(idle);
         }
         self.map
             .as_ref()
@@ -1316,11 +1366,14 @@ fn render_loop(mut engine: Engine, frames: &SyncSender<Delivery>, on_frame: &dyn
         let Some(delivery) = engine.render() else {
             continue;
         };
-        // Drop the frame rather than stall if the UI has not taken the last
-        // one yet, but draw again so the newest state always gets there.
+        // Mark the channel busy *before* sending so a concurrent `take_frame`
+        // on the UI thread cannot pop the frame and clear `frame_pending`
+        // before we set it.
+        inbox.mark_frame_sent();
         match frames.try_send(delivery) {
             Ok(()) => {
                 crate::trace::count("render.delivery.sent");
+                engine.last_sent = Some(Instant::now());
                 on_frame();
             }
             Err(error) => {

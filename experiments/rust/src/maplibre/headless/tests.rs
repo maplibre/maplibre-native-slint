@@ -217,6 +217,26 @@ fn a_retry_waits_longer_after_each_failure_and_starts_over_on_success() {
     assert_eq!(retry.at, Some(start + Retry::FIRST));
 }
 
+#[test]
+fn pending_frame_and_pacing_hold_back_extra_renders() {
+    let mut engine = engine((64, 48), "file:///unused.json".to_owned());
+    assert!(engine.wants_frame());
+
+    // A frame sitting in the channel stops the render thread from drawing
+    // another until the UI takes it.
+    engine.inbox.mark_frame_sent();
+    assert!(!engine.wants_frame());
+    engine.inbox.frame_taken();
+    assert!(engine.wants_frame());
+
+    // Immediately after sending a frame, pacing holds back the next frame
+    // until `FRAME_INTERVAL` has elapsed.
+    let now = Instant::now();
+    engine.last_sent = Some(now);
+    assert!(engine.paced_until(now).is_some());
+    assert!(engine.paced_until(now + FRAME_INTERVAL).is_none());
+}
+
 /// Runs the engine as the render thread does, with no command arriving, until
 /// it draws a frame that `wanted` accepts.
 fn run_engine_until(engine: &mut Engine, what: &str, wanted: impl Fn(&Frame) -> bool) {

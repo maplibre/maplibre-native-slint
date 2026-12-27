@@ -1,5 +1,8 @@
 mod maplibre;
+mod stress;
 mod window;
+
+use std::process::ExitCode;
 
 slint::include_modules!();
 
@@ -20,7 +23,14 @@ fn setup_styles(ui: &MapWindow) {
     ui.set_style_urls(ModelRc::new(VecModel::from(urls)));
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() -> Result<ExitCode, slint::PlatformError> {
+    let stress = match stress::requested() {
+        Ok(stress) => stress,
+        Err(error) => {
+            eprintln!("{error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     // Before any window exists: it decides what the window is drawn with.
     let share = window::select_renderer()?;
     let ui = MapWindow::new()?;
@@ -29,7 +39,10 @@ fn main() -> Result<(), slint::PlatformError> {
     maplibre::init(&ui, &map);
     setup_styles(&ui);
 
-    ui.run()
+    let stress = stress.map(|duration| stress::Stress::start(&ui, duration));
+
+    ui.run()?;
+    Ok(stress.map_or(ExitCode::SUCCESS, |stress| stress.exit_code()))
     // Dropping the map waits for its render thread, which is what lets the
     // tile cache close properly.
 }

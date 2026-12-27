@@ -192,3 +192,168 @@ fn moving_the_camera_cancels_a_fly_to() {
     run_until(&mut map, "the map to settle again", |map, _| map.map_idle());
     assert_eq!(map.camera(), taken_back);
 }
+
+#[test]
+fn a_retry_waits_longer_after_each_failure_and_starts_over_on_success() {
+    let start = Instant::now();
+    let mut retry = Retry::default();
+    assert!(retry.due(start));
+
+    let mut waits = Vec::new();
+    let mut now = start;
+    for _ in 0..6 {
+        retry.failed(now);
+        assert!(!retry.due(now));
+        let next = retry.at.expect("a failure sets the next try");
+        waits.push((next - now).as_secs());
+        now = next;
+        assert!(retry.due(now));
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 10, 10]);
+
+    retry.succeeded();
+    assert!(retry.due(start));
+    retry.failed(start);
+    assert_eq!(retry.at, Some(start + Retry::FIRST));
+}
+
+/// Runs the engine as the render thread does, with no command arriving, until
+/// it draws a frame that `wanted` accepts.
+fn run_engine_until(engine: &mut Engine, what: &str, wanted: impl Fn(&Frame) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        engine.pump();
+        if engine.wants_frame()
+            && let Some(delivery) = engine.render()
+            && wanted(&delivery.frame)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn engine(size: (u32, u32), style_url: String) -> Engine {
+    Engine::new(
+        size,
+        style_url,
+        MapCamera::default(),
+        Arc::default(),
+        Arc::default(),
+    )
+}
+
+#[test]
+fn a_map_that_cannot_be_made_is_tried_again_after_a_pause() {
+    if !renderer_tests_enabled() {
+        return;
+    }
+    let mut engine = engine((64, 48), flat_style("lost", "#ffffff"));
+    engine.apply(Command::FlyTo {
+        camera: MapCamera {
+            lat: 35.0,
+            lon: 139.0,
+            zoom: 5.0,
+            ..MapCamera::default()
+        },
+        duration: Some(Duration::from_secs(60)),
+        id: 1,
+    });
+    run_engine_until(&mut engine, "the flight to take off", |_| true);
+    while !engine.animating {
+        run_engine_until(&mut engine, "the flight to take off", |_| true);
+    }
+
+    // No target can have this size: resizing to it loses the map, and making
+    // another fails too.
+    engine.apply(Command::Resize((0, 48)));
+    assert!(engine.render().is_none());
+    assert!(engine.map.is_none());
+    assert!(engine.wants_frame());
+    assert!(engine.render().is_none());
+    assert!(engine.map.is_none());
+    assert!(!engine.wants_frame(), "it would try again without a pause");
+
+    // What stood in the way goes, without a command to say so.
+    engine.size = (64, 48);
+    run_engine_until(&mut engine, "the map to come back", |_| true);
+}
+
+/// A device whose textures are at most `max_size` pixels a side.
+#[cfg(shared_frames)]
+fn gpu_limited_to(max_size: u32) -> Gpu {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // As `window::select_renderer` asks for.
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("finding an adapter");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: max_size,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .expect("creating a device");
+    Gpu {
+        instance,
+        device,
+        queue,
+    }
+}
+
+#[cfg(shared_frames)]
+#[test]
+fn a_map_that_cannot_share_is_read_back_until_it_can() {
+    if !renderer_tests_enabled() {
+        return;
+    }
+    // Too wide for the shared device, but not for the map's own.
+    let mut engine = engine((4096, 16), flat_style("unshared", "#ff0000"));
+    engine.share = true;
+    engine.apply(Command::Gpu(gpu_limited_to(2048)));
+    run_engine_until(
+        &mut engine,
+        "a frame read back",
+        |frame| matches!(frame, Frame::Pixels(pixels) if (pixels.width, pixels.height) == (4096, 16)),
+    );
+
+    // The map is kept meanwhile, so its style does not load again.
+    assert!(engine.map.is_some());
+
+    engine.apply(Command::Resize((64, 48)));
+    run_engine_until(&mut engine, "a shared frame", |frame| {
+        matches!(frame, Frame::Shared(_))
+    });
+}
+
+#[cfg(shared_frames)]
+#[test]
+fn a_ring_that_cannot_be_resized_is_read_back_until_it_can() {
+    if !renderer_tests_enabled() {
+        return;
+    }
+    let mut engine = engine((64, 48), flat_style("outgrown", "#ff0000"));
+    engine.share = true;
+    engine.apply(Command::Gpu(gpu_limited_to(2048)));
+    run_engine_until(&mut engine, "a shared frame", |frame| {
+        matches!(frame, Frame::Shared(_))
+    });
+
+    engine.apply(Command::Resize((4096, 16)));
+    run_engine_until(&mut engine, "a frame read back", |frame| {
+        matches!(frame, Frame::Pixels(_))
+    });
+
+    engine.apply(Command::Resize((64, 48)));
+    run_engine_until(&mut engine, "sharing to come back", |frame| {
+        matches!(frame, Frame::Shared(_))
+    });
+}

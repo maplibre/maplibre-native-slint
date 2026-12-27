@@ -191,12 +191,9 @@ impl CameraController {
     }
 }
 
-/// A frame read back from the GPU, as premultiplied RGBA.
-pub struct Pixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+/// A frame read back from the GPU, as premultiplied RGBA ready for Slint
+/// without a second copy on the UI thread.
+pub type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
 
 /// A rendered map image.
 pub enum Frame {
@@ -1105,11 +1102,10 @@ impl Engine {
         let (width, height) = (image.size.width, image.size.height);
         // Slint panics on a buffer that does not match its dimensions.
         let length = width as usize * height as usize * 4;
-        Some(Frame::Pixels(Pixels {
-            width,
-            height,
-            rgba: image.data.get(..length)?.to_vec(),
-        }))
+        let bytes = image.data.get(..length)?;
+        Some(Frame::Pixels(Pixels::clone_from_slice(
+            bytes, width, height,
+        )))
     }
 
     /// Holds the frame just drawn into the ring for the UI, which hands it

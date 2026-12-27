@@ -110,12 +110,7 @@ fn push_state(ui: &MapWindow, map: &mut MapLibre) {
 #[cfg_attr(not(shared_frames), allow(unused_variables))]
 fn frame_image(map: &mut MapLibre, frame: Frame) -> Option<slint::Image> {
     match frame {
-        Frame::Pixels(image) => {
-            let _s = crate::trace::span("ui.pixel_buffer_clone");
-            Some(slint::Image::from_rgba8_premultiplied(
-                slint::SharedPixelBuffer::clone_from_slice(&image.rgba, image.width, image.height),
-            ))
-        }
+        Frame::Pixels(buffer) => Some(slint::Image::from_rgba8_premultiplied(buffer)),
         // Already on the GPU the window draws with.
         #[cfg(shared_frames)]
         Frame::Shared(shared) => map.show_shared(shared),

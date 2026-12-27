@@ -115,8 +115,9 @@ fn run_until(
 }
 
 fn is_flat(pixels: &Pixels, rgb: [u8; 3]) -> bool {
-    pixels.rgba.len() == (pixels.width * pixels.height * 4) as usize
-        && pixels.rgba.chunks_exact(4).all(|px| px[..3] == rgb)
+    let bytes = pixels.as_bytes();
+    bytes.len() == (pixels.width() * pixels.height() * 4) as usize
+        && bytes.chunks_exact(4).all(|px| px[..3] == rgb)
 }
 
 #[test]
@@ -150,7 +151,7 @@ fn a_resize_reaches_the_frames() {
     });
     run_until(&mut map, "the new size", |_, frame| {
         frame.is_some_and(|frame| {
-            (frame.width, frame.height) == (120, 80) && is_flat(frame, [0, 255, 0])
+            (frame.width(), frame.height()) == (120, 80) && is_flat(frame, [0, 255, 0])
         })
     });
 }
@@ -342,7 +343,7 @@ fn a_map_that_cannot_share_is_read_back_until_it_can() {
     run_engine_until(
         &mut engine,
         "a frame read back",
-        |frame| matches!(frame, Frame::Pixels(pixels) if (pixels.width, pixels.height) == (4096, 16)),
+        |frame| matches!(frame, Frame::Pixels(pixels) if (pixels.width(), pixels.height()) == (4096, 16)),
     );
 
     // The map is kept meanwhile, so its style does not load again.

@@ -238,6 +238,23 @@ fn pending_frame_and_pacing_hold_back_extra_renders() {
     assert!(engine.paced_until(now + FRAME_INTERVAL).is_none());
 }
 
+#[cfg(shared_frames)]
+#[test]
+fn resume_wakes_only_when_render_hit_pause() {
+    let inbox = Inbox::default();
+    // Pausing and resuming while the render thread never checked `paused`
+    // does not set `woken`.
+    inbox.pause();
+    inbox.resume();
+    assert!(!lock(&inbox.state).woken);
+
+    // Once the render thread checks `is_paused_for_render`, `resume` wakes it.
+    inbox.pause();
+    assert!(inbox.is_paused_for_render());
+    inbox.resume();
+    assert!(lock(&inbox.state).woken);
+}
+
 /// Runs the engine as the render thread does, with no command arriving, until
 /// it draws a frame that `wanted` accepts.
 fn run_engine_until(engine: &mut Engine, what: &str, wanted: impl Fn(&Frame) -> bool) {

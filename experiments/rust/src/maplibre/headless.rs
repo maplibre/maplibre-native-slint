@@ -497,6 +497,10 @@ struct Inbox {
     /// Slint may be about to reconfigure the window's surface: the map draws
     /// nothing until it no longer is.
     paused: AtomicBool,
+    /// Set by the render thread when it actually hits a pause, so `resume`
+    /// only wakes it when a draw was held back.
+    #[cfg(shared_frames)]
+    wake_on_resume: AtomicBool,
     /// A finished frame is sitting in the channel waiting for the UI thread to
     /// take it, so rendering another would only overwrite or drop it.
     frame_pending: AtomicBool,
@@ -571,12 +575,32 @@ impl Inbox {
         }
     }
 
-    /// Lets the map draw again after a pause.
+    /// Lets the map draw again after a pause, waking the render thread only if
+    /// it actually tried to render while paused.
     #[cfg(shared_frames)]
     fn resume(&self) {
-        if self.paused.swap(false, Ordering::SeqCst) {
+        if self.paused.swap(false, Ordering::SeqCst)
+            && self.wake_on_resume.swap(false, Ordering::SeqCst)
+        {
             self.wake();
         }
+    }
+
+    /// Returns whether the map is paused; if so, asks `resume` to wake the
+    /// render thread once the pause ends.
+    fn is_paused_for_render(&self) -> bool {
+        if !self.paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(shared_frames)]
+        {
+            self.wake_on_resume.store(true, Ordering::SeqCst);
+            if !self.paused.load(Ordering::SeqCst) {
+                self.wake_on_resume.store(false, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
     }
 
     fn mark_frame_sent(&self) {
@@ -603,7 +627,7 @@ impl Inbox {
             let _s = crate::trace::span("render.draw_lock_wait");
             lock(&self.drawing)
         };
-        if self.paused() {
+        if self.is_paused_for_render() {
             crate::trace::count("render.draw_paused");
             None
         } else {
@@ -867,14 +891,14 @@ impl Engine {
 
     /// Whether another frame is worth rendering.
     fn wants_frame(&self) -> bool {
-        if self.stalled || self.inbox.paused() || self.inbox.frame_pending() {
+        if self.stalled || self.inbox.frame_pending() {
             return false;
         }
         let now = Instant::now();
-        if !self.has_work(now) {
+        if !self.has_work(now) || self.paced_until(now).is_some() {
             return false;
         }
-        self.paced_until(now).is_none()
+        !self.inbox.is_paused_for_render()
     }
 
     /// When the render thread has to look again with nothing arriving.
@@ -884,15 +908,20 @@ impl Engine {
             return now + STALL_POLL;
         }
         let idle = now + IDLE_TICK;
-        // A pause or pending channel frame ends with a wake, so a repaint that
-        // is due does not have to be watched for meanwhile.
-        if self.inbox.paused() || self.inbox.frame_pending() {
+        // A pending channel frame ends with a wake from `take_frame`, so no
+        // shorter deadline is needed meanwhile.
+        if self.inbox.frame_pending() {
             return idle;
         }
         if self.has_work(now)
             && let Some(at) = self.paced_until(now)
         {
             return at.min(idle);
+        }
+        // If `wants_frame` was blocked only by `paused`, `wake_on_resume` is
+        // armed and `resume` will wake us immediately.
+        if self.inbox.paused() {
+            return idle;
         }
         self.map
             .as_ref()

@@ -1,214 +1,77 @@
-// Integration tests for MapLibre Native Slint
-// These tests verify the integration between components
+// Integration tests for mln-rs as this crate builds it: its wgpu backend, with
+// no window and no Slint involved. The tests of the map's own thread are next
+// to the code, in `src/maplibre/headless/tests.rs`.
 
-use std::num::NonZeroU32;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use mln_rs::mln_engine::camera::{CameraOptions, CameraUpdate};
+use mln_rs::mln_style::geo::LatLng;
+use mln_rs::mln_style::size::Size;
+use mln_rs::{ContextOptions, DemandMode, FrameDisposition, LogicalExtent, MapOptions, MapTarget};
 
-use maplibre_native::tile_server_options::TileServerOptions;
-use maplibre_native::{CameraUpdate, LatLng, ResourceOptions};
+const STYLE: &str = r##"{
+    "version": 8,
+    "sources": {},
+    "layers": [
+        {"id": "background", "type": "background", "paint": {"background-color": "#ff0000"}}
+    ]
+}"##;
 
-fn renderer_test_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn renderer_tests_enabled() -> bool {
-    std::env::var_os("MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS").as_deref() == Some("1".as_ref())
-}
-
-fn display_configured() -> bool {
-    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
-}
-
-fn skip_without_display() -> bool {
-    if !renderer_tests_enabled() {
+fn skip_renderer_tests() -> bool {
+    let enabled = std::env::var_os("MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS")
+        .is_some_and(|value| value == "1");
+    if !enabled {
         eprintln!("skipping renderer integration test: opt-in env not set");
-        true
-    } else if (cfg!(target_os = "linux") || cfg!(target_os = "freebsd")) && !display_configured() {
-        eprintln!("skipping renderer integration test: no display configured");
-        true
-    } else {
-        false
     }
+    !enabled
 }
 
-fn resource_options_with_cache(path: PathBuf) -> ResourceOptions {
-    ResourceOptions::default()
-        .with_tile_server_options(&TileServerOptions::default())
-        .with_cache_path(path)
-}
-
-fn test_camera() -> CameraUpdate {
-    CameraUpdate::new()
-        .center(LatLng { lat: 0.0, lng: 0.0 })
-        .zoom(0.0)
-        .bearing(0.0)
-        .pitch(0.0)
-}
-
-#[test]
-fn test_image_renderer_builder_creation() {
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-
-    // Test that we can create an ImageRendererBuilder with valid parameters
-    let width = NonZeroU32::new(512).unwrap();
-    let height = NonZeroU32::new(512).unwrap();
-
-    let _builder = ImageRendererBuilder::new()
-        .with_size(width, height)
-        .with_pixel_ratio(1.0);
-
-    // If we get here, the builder was created successfully
-    assert!(true);
+fn assert_red(map: &mut mln_rs::Map, size: Size) {
+    let result = map.render(DemandMode::Force).expect("rendering");
+    assert_eq!(result.disposition, FrameDisposition::Rendered);
+    let image = map.read_pixels().expect("reading the frame back");
+    assert_eq!(
+        (image.size.width, image.size.height),
+        (size.width, size.height)
+    );
+    assert!(
+        image
+            .data
+            .chunks_exact(4)
+            .all(|px| px == [255, 0, 0, 255].as_slice()),
+        "the background is not the style's colour"
+    );
 }
 
 #[test]
-fn test_static_renderer_creation() {
-    if skip_without_display() {
+fn test_offscreen_map_draws_its_style_at_every_size() {
+    if skip_renderer_tests() {
         return;
     }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
+    let context = mln_rs::context(&ContextOptions::default()).expect("creating a context");
+    let size = Size::new(256, 256);
+    let mut map = context
+        .create_map(MapOptions {
+            size,
+            pixel_ratio: 1.0,
+            ..Default::default()
+        })
+        .expect("creating a map");
+    map.load_style_json(STYLE);
+    map.set_target(MapTarget::Offscreen { size, device: None })
+        .expect("attaching the render target");
+    map.update_camera(&CameraUpdate {
+        camera: CameraOptions {
+            center: LatLng::new(35.0, 139.0).ok(),
+            zoom: Some(4.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    map.process_events();
+    assert_red(&mut map, size);
 
-    // Test that we can create a static renderer
-    let width = NonZeroU32::new(256).unwrap();
-    let height = NonZeroU32::new(256).unwrap();
-
-    let _renderer = ImageRendererBuilder::new()
-        .with_size(width, height)
-        .with_pixel_ratio(1.0)
-        .build_static_renderer();
-
-    // If we get here, the renderer was created successfully
-    assert!(true);
-}
-
-#[test]
-fn test_style_url_loading() {
-    if skip_without_display() {
-        return;
+    for (width, height) in [(512, 512), (1024, 768)] {
+        let size = Size::new(width, height);
+        map.resize(LogicalExtent::new(size, 1.0)).expect("resizing");
+        assert_red(&mut map, size);
     }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
-
-    // Test that we can load a style URL
-    let width = NonZeroU32::new(256).unwrap();
-    let height = NonZeroU32::new(256).unwrap();
-
-    let _renderer = ImageRendererBuilder::new()
-        .with_size(width, height)
-        .with_pixel_ratio(1.0)
-        .build_static_renderer();
-
-    // Just verify we can create the renderer
-    // Actual style loading would require network access
-    assert!(true);
-}
-
-#[test]
-fn test_multiple_renderers() {
-    if skip_without_display() {
-        return;
-    }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
-
-    // Test that we can create multiple renderers
-    let sizes = vec![(256, 256), (512, 512), (1024, 768)];
-
-    for (w, h) in sizes {
-        let width = NonZeroU32::new(w).unwrap();
-        let height = NonZeroU32::new(h).unwrap();
-
-        let _renderer = ImageRendererBuilder::new()
-            .with_size(width, height)
-            .with_pixel_ratio(1.0)
-            .build_static_renderer();
-    }
-
-    assert!(true);
-}
-
-#[test]
-fn test_pixel_ratios() {
-    if skip_without_display() {
-        return;
-    }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
-
-    // Test different pixel ratios
-    let width = NonZeroU32::new(256).unwrap();
-    let height = NonZeroU32::new(256).unwrap();
-
-    let ratios = vec![1.0, 1.5, 2.0, 3.0];
-
-    for ratio in ratios {
-        let _renderer = ImageRendererBuilder::new()
-            .with_size(width, height)
-            .with_pixel_ratio(ratio)
-            .build_static_renderer();
-    }
-
-    assert!(true);
-}
-
-#[test]
-fn test_cache_path_creation() {
-    if skip_without_display() {
-        return;
-    }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
-    use std::path::Path;
-
-    // Test renderer with cache path
-    let width = NonZeroU32::new(256).unwrap();
-    let height = NonZeroU32::new(256).unwrap();
-    let cache_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_cache.sqlite");
-
-    let _renderer = ImageRendererBuilder::new()
-        .with_size(width, height)
-        .with_pixel_ratio(1.0)
-        .with_resource_options(resource_options_with_cache(cache_path.clone()))
-        .build_static_renderer();
-
-    assert!(true);
-
-    // Clean up test cache file if it exists
-    let _ = std::fs::remove_file(&cache_path);
-}
-
-#[test]
-fn test_render_static_basic() {
-    if skip_without_display() {
-        return;
-    }
-    let _guard = renderer_test_lock().lock().unwrap();
-    use maplibre_native::ImageRendererBuilder;
-    use std::num::NonZeroU32;
-
-    // Test basic static rendering (without style, will likely fail but shouldn't panic)
-    let width = NonZeroU32::new(256).unwrap();
-    let height = NonZeroU32::new(256).unwrap();
-
-    let mut renderer = ImageRendererBuilder::new()
-        .with_size(width, height)
-        .with_pixel_ratio(1.0)
-        .build_static_renderer();
-
-    // Try to render without loading style - this may fail but shouldn't panic
-    let camera = test_camera();
-    let result = renderer.render_static(&camera);
-
-    // Just verify we can call the method
-    // The result may be Err since we haven't loaded a style
-    assert!(result.is_ok() || result.is_err());
 }

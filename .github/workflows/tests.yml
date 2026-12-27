@@ -24,7 +24,9 @@ jobs:
     # The label, rather than the matrix values, so the existing
     # "Run Tests (Release)" and "Run Tests (Debug)" check names do not change.
     name: Run Tests (${{ matrix.label }})
-    runs-on: ubuntu-latest
+    # ubuntu-latest has GCC 15, whose new warnings are errors in the MapLibre
+    # Native this repository pins. 24.04 is also what the build guide covers.
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
@@ -105,6 +107,10 @@ jobs:
 
     - name: Setup Rust
       uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        # The action defaults to `-D warnings`. All the Rust built here belongs
+        # to dependencies, where a lint new in stable must not fail the build.
+        rustflags: ""
 
     - name: Checkout code
       uses: actions/checkout@v5

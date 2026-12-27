@@ -15,7 +15,7 @@ Two directories are the repository:
 
 Everything under [`experiments/`](experiments/) is an experiment. It is not supported, it may be broken at any moment, and it will be deleted if it leads nowhere:
 
-- [`experiments/rust/`](experiments/rust/) reaches MapLibre through `maplibre-native-rs`. It is not a way to build this without C++: the crate builds MapLibre Native from source underneath.
+- [`experiments/rust/`](experiments/rust/) renders with [mln-rs](https://github.com/maplibre/mln-rs), an experimental MapLibre renderer written in Rust. It does not use MapLibre Native or the C++ code here.
 - [`experiments/ffi/`](experiments/ffi/) explores the experimental C API from `maplibre-native-ffi`.
 
 Use the path this repository supports rather than assembling your own beside it. In particular, do not stand up a GL or EGL context of your own next to the one Slint's renderer owns.
@@ -48,7 +48,7 @@ If you want something that works today, use the C++ path as the reference implem
 - The authoritative backend wiring lives in [`cpp/main.cpp`](cpp/main.cpp)
 - The demo shell lives in [`cpp/map_window.slint`](cpp/map_window.slint)
 
-The Rust demo exists to mirror the same Slint component contract, but it depends on [`maplibre-native-rs`](https://github.com/maplibre/maplibre-native-rs) and its current 0.8.x API surface. It is still only practical on Linux today. Treat it as an experimental companion, not the primary integration path.
+The Rust demo exists to mirror the same Slint component contract, but it depends on [mln-rs](https://github.com/maplibre/mln-rs), which is itself experimental. Treat it as an experimental companion, not the primary integration path.
 
 ## Quick Start
 
@@ -186,8 +186,8 @@ cmake -B build \
 ### Experimental backend
 
 - [`experiments/rust/main.slint`](experiments/rust/main.slint) mirrors the same Slint component contract as the C++ demo
-- [`experiments/rust/src/maplibre.rs`](experiments/rust/src/maplibre.rs) wires `MMapAdapter` to `maplibre-native-rs`
-- This path is useful for experimentation on Linux, but it is not the repository's primary story today
+- [`experiments/rust/src/maplibre.rs`](experiments/rust/src/maplibre.rs) wires `MMapAdapter` to mln-rs
+- This path is useful for experimentation, but it is not the repository's primary story today
 
 ## Rendering Paths
 
@@ -212,7 +212,7 @@ with `file://`, with no local HTTP server in front of them. See
 - [`src/`](src/) - reusable Slint component API
 - [`cpp/`](cpp/) - canonical C++ backend integration and demo app
 - [`experiments/`](experiments/) - experiments, not part of the supported path:
-  - [`experiments/rust/`](experiments/rust/) - Linux-oriented experimental Rust backend integration
+  - [`experiments/rust/`](experiments/rust/) - experimental Rust backend integration, on mln-rs
   - [`experiments/ffi/`](experiments/ffi/) - exploration of the experimental C API from `maplibre-native-ffi`
 - [`vendor/`](vendor/) - MapLibre Native and other vendored dependencies
 - [`docs/build_guides/`](docs/build_guides/) - platform-specific build guides
@@ -227,15 +227,14 @@ Relevant test/documentation entrypoints:
 
 For the Rust backend specifically:
 
-- use Rust 1.90 or newer (`maplibre-native-rs` 0.8.x requires it)
-- on Linux, the default backend is OpenGL and `cargo test` builds `maplibre-native` from source through `maplibre-native-rs`
+- use Rust 1.98 or newer (mln-rs requires it)
 - renderer integration tests are opt-in via `MAPLIBRE_NATIVE_SLINT_RUN_RENDERER_TESTS=1` so CI can stay headless by default
 
 For day-to-day validation, the most important checks are:
 
 - the C++ demo builds and launches on Linux, Windows, and macOS
 - the reusable Slint contract in [`src/`](src/) stays compatible with both demo shells
-- the Rust demo remains aligned with the same `MMapView` / `MMapAdapter` contract on Linux
+- the Rust demo remains aligned with the same `MMapView` / `MMapAdapter` contract
 
 ## Roadmap
 

@@ -210,6 +210,18 @@ if (NOT TARGET Slint::Slint)
   )
 
   FetchContent_MakeAvailable(Slint)
+
+  # slint-compiler uses jemalloc only to run faster. tikv-jemalloc-sys 0.7.1
+  # merges MAKEFLAGS wrongly and fails under a parallel Makefile build, which is
+  # what CMake generates by default on Linux and macOS.
+  # https://github.com/tikv/jemallocator/issues/167
+  if(TARGET slint-compiler)
+    get_target_property(_slint_compiler_features slint-compiler CORROSION_FEATURES)
+    if(_slint_compiler_features)
+      list(REMOVE_ITEM _slint_compiler_features jemalloc)
+      set_property(TARGET slint-compiler PROPERTY CORROSION_FEATURES ${_slint_compiler_features})
+    endif()
+  endif()
 endif()
 
 # Ensure FetchContent actually populated the Slint content if we expected it

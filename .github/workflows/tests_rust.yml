@@ -11,6 +11,7 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -30,11 +31,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       
-      - name: Install Protocol Buffers Compiler
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,28 +41,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            ccache \
-            cmake \
-            g++ \
-            git \
-            glslang-dev \
-            glslang-tools \
-            libcurl4-openssl-dev \
             libfontconfig1-dev \
-            libglfw3-dev \
-            libgtk-3-dev \
-            libicu-dev \
-            libjpeg-turbo8-dev \
-            libpng-dev \
-            pkg-config \
             libssl-dev \
-            libuv1-dev \
-            libwebp-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            spirv-tools
+            pkg-config
       
       - name: Cache cargo registry
         uses: actions/cache@v5
@@ -87,13 +64,9 @@ jobs:
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('experiments/rust/**/Cargo.lock') }}
       
       - name: Build
-        env:
-          MLN_CMAKE_CXX_LAUNCHER: ccache
         run: cargo build --verbose
         working-directory: ./experiments/rust
       
       - name: Run tests
-        env:
-          MLN_CMAKE_CXX_LAUNCHER: ccache
         run: cargo test --verbose
         working-directory: ./experiments/rust

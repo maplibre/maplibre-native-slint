@@ -20,6 +20,19 @@ export component MMapView {
     in property <float> bearing: 0;
     in property <float> pitch: 0;
     in property <bool> interactive: true;
+    // How a frame of another size than the view is shown, which is every frame
+    // until the map has caught up with a resize. By default it stays centred
+    // at its own scale, as the map keeps its centre in the middle of the view.
+    // A backend whose frames do not follow the size of the view needs `fill`.
+    in property <ImageFit> frame-fit: preserve;
+
+    // The view takes the room it is given. Without this it would take its
+    // preferred size from the frame it shows, and the map is resized to the
+    // view, so an old frame would have a say in the size of the next one.
+    preferred-width: 0px;
+    preferred-height: 0px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
 
     // --- out: reactive camera state ---
     out property <float> current-lat: MMapAdapter.current-lat;
@@ -98,6 +111,7 @@ export component MMapView {
     // --- internal: map image display ---
     Image {
         source: MMapAdapter.frame;
+        image-fit: root.frame-fit;
         width: 100%;
         height: 100%;
 

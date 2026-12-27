@@ -3370,6 +3370,7 @@ name = "maplibre_native_slint"
 version = "0.1.0"
 dependencies = [
  "mln-rs",
+ "pollster",
  "slint",
  "slint-build",
 ]

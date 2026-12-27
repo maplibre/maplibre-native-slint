@@ -56,6 +56,35 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// back while every texture of the ring is held.
 const STALL_POLL: Duration = Duration::from_millis(1);
 
+/// When to try again something that failed for want of a resource, such as GPU
+/// memory, which may come back without anything telling the map. Waits longer
+/// after each failure in a row.
+#[derive(Debug, Default)]
+struct Retry {
+    /// Not before this, once a try has failed.
+    at: Option<Instant>,
+    /// How long the last failure waits.
+    wait: Duration,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_secs(1);
+    const LONGEST: Duration = Duration::from_secs(10);
+
+    fn due(&self, now: Instant) -> bool {
+        self.at.is_none_or(|at| at <= now)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.wait = (self.wait * 2).clamp(Self::FIRST, Self::LONGEST);
+        self.at = Some(now + self.wait);
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Fly-to duration. The map picks one from the distance when none is given;
 /// `MAPLIBRE_FLY_MS` overrides it, for GPUs too slow to animate a long flight.
 fn fly_duration() -> Option<Duration> {
@@ -538,6 +567,8 @@ struct Ring {
     /// Tells a frame handed back from this ring from one of a ring replaced
     /// since.
     id: u64,
+    /// The device the textures are on.
+    device: wgpu::Device,
     textures: Vec<wgpu::Texture>,
     /// The frames the UI holds, by slot.
     held: Vec<Option<AcquiredFrame>>,
@@ -549,8 +580,9 @@ impl Ring {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
     /// A ring of textures on the window's device, and the same textures as the
-    /// map borrows them.
-    fn new(gpu: &Gpu, (width, height): (u32, u32)) -> (Self, BorrowedRing) {
+    /// map borrows them. Fails if the device cannot make them, such as for want
+    /// of memory.
+    fn new(gpu: &Gpu, (width, height): (u32, u32)) -> Result<(Self, BorrowedRing), String> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
         let descriptor = wgpu::TextureDescriptor {
@@ -567,9 +599,18 @@ impl Ring {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
+        // wgpu panics on an error that no scope takes. Scopes belong to the
+        // thread, so these take none of the window's.
+        let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let textures: Vec<_> = (0..RING_DEPTH)
             .map(|_| gpu.device.create_texture(&descriptor))
             .collect();
+        let validation = pollster::block_on(validation.pop());
+        let memory = pollster::block_on(memory.pop());
+        if let Some(error) = memory.or(validation) {
+            return Err(error.to_string());
+        }
         let borrowed = BorrowedRing::webgpu(mln_rs::mln_webgpu::BorrowedTextures {
             textures: textures.clone(),
             size: mln_rs::mln_gfx::Size::new(width, height),
@@ -577,10 +618,11 @@ impl Ring {
         });
         let ring = Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            device: gpu.device.clone(),
             held: (0..textures.len()).map(|_| None).collect(),
             textures,
         };
-        (ring, borrowed)
+        Ok((ring, borrowed))
     }
 }
 
@@ -592,7 +634,10 @@ struct Engine {
     context: Option<Context>,
     inbox: Arc<Inbox>,
     status: Arc<Status>,
+    /// The size the UI asked for.
     size: (u32, u32),
+    /// The size of the map's render target, which `render` brings to `size`.
+    target_size: (u32, u32),
     style_url: String,
     camera: MapCamera,
     /// A fly-to that has not been started yet.
@@ -616,10 +661,15 @@ struct Engine {
     /// than reading frames back.
     #[cfg_attr(not(shared_frames), allow(dead_code))]
     share: bool,
+    /// When to make a map again after failing to.
+    map_retry: Retry,
     #[cfg(shared_frames)]
     gpu: Option<Gpu>,
     #[cfg(shared_frames)]
     ring: Option<Ring>,
+    /// When to try sharing again after failing to.
+    #[cfg(shared_frames)]
+    share_retry: Retry,
 }
 
 impl Engine {
@@ -636,6 +686,7 @@ impl Engine {
             inbox,
             status,
             size,
+            target_size: size,
             style_url,
             camera,
             pending_fly: None,
@@ -646,24 +697,25 @@ impl Engine {
             animating: false,
             stalled: false,
             share: false,
+            map_retry: Retry::default(),
             #[cfg(shared_frames)]
             gpu: None,
             #[cfg(shared_frames)]
             ring: None,
+            #[cfg(shared_frames)]
+            share_retry: Retry::default(),
         }
     }
 
+    /// Takes on what a command asks for. Leaves anything that needs the device
+    /// to [`Engine::render`], as the map may be paused.
     fn apply(&mut self, command: Command) {
         match command {
             Command::Resize(size) => {
                 if self.size != size {
                     self.size = size;
-                    // Resize the target rather than rebuilding the map: that
-                    // keeps the renderer, the tiles and the loaded style.
-                    if let Err(error) = self.resize_target() {
-                        eprintln!("resizing the render target failed: {error}");
-                        self.drop_map();
-                    }
+                    // The ring is replaced, whoever holds its textures.
+                    self.stalled = false;
                     self.mark_dirty();
                 }
             }
@@ -701,7 +753,8 @@ impl Engine {
             Command::Gpu(gpu) => {
                 if self.share {
                     self.gpu = Some(gpu);
-                    self.attach_ring_or_read_back();
+                    self.share_retry.succeeded();
+                    self.stalled = false;
                     self.mark_dirty();
                 }
             }
@@ -732,8 +785,12 @@ impl Engine {
         if self.stalled || self.inbox.paused() {
             return false;
         }
+        if self.map.is_none() {
+            return self.map_retry.due(Instant::now());
+        }
         self.dirty
             || self.animating
+            || self.share_due()
             || self.map.as_ref().is_some_and(|map| {
                 map.has_pending_update() || map.repaint_at().is_some_and(|at| at <= Instant::now())
             })
@@ -802,17 +859,7 @@ impl Engine {
     fn render(&mut self) -> Option<Delivery> {
         let inbox = Arc::clone(&self.inbox);
         let _drawing = inbox.draw()?;
-        if self.map.is_none()
-            && let Err(error) = self.create_map()
-        {
-            eprintln!("creating the map failed: {error}");
-            // Not until something changes, or this would spin.
-            self.dirty = false;
-            return None;
-        }
-        // Sharing failed and took the map with it. `dirty` stays set, so the
-        // next pass makes a map that is read back.
-        if self.map.is_none() {
+        if !self.prepare() {
             return None;
         }
 
@@ -868,6 +915,42 @@ impl Engine {
             camera,
             flight: self.flight,
         })
+    }
+
+    /// Makes the map if there is none and brings its render target up to date.
+    /// Returns whether there is a map to render.
+    fn prepare(&mut self) -> bool {
+        if self.map.is_none() {
+            if let Err(error) = self.create_map() {
+                eprintln!("creating the map failed: {error}");
+                self.map_retry.failed(Instant::now());
+                return false;
+            }
+            self.map_retry.succeeded();
+        }
+        // First, as it takes the current size, and a ring of a device the
+        // window has left is not worth resizing.
+        #[cfg(shared_frames)]
+        if self.share_due() {
+            self.start_sharing();
+        }
+        if self.target_size != self.size {
+            self.resize_target();
+        }
+        self.map.is_some()
+    }
+
+    /// Whether to try rendering on the window's device: it is known, the map
+    /// is not on it yet, and the last failure is long enough ago.
+    fn share_due(&self) -> bool {
+        #[cfg(shared_frames)]
+        return self.gpu.as_ref().is_some_and(|gpu| {
+            self.ring
+                .as_ref()
+                .is_none_or(|ring| ring.device != gpu.device)
+        }) && self.share_retry.due(Instant::now());
+        #[cfg(not(shared_frames))]
+        false
     }
 
     /// Whether the map renders into a ring on the window's device.
@@ -947,65 +1030,132 @@ impl Engine {
         }
     }
 
-    /// Starts rendering into a ring of textures on the window's device, or
-    /// goes on reading frames back if that fails.
+    /// Moves the map onto the window's device, or has its frames read back until
+    /// the next try if that fails.
     #[cfg(shared_frames)]
-    fn attach_ring_or_read_back(&mut self) {
+    fn start_sharing(&mut self) {
+        match self.attach_ring() {
+            Ok(()) => {
+                if self.share_retry.at.is_some() {
+                    eprintln!("rendering on the window's device again");
+                }
+                self.share_retry.succeeded();
+                self.dirty = true;
+            }
+            Err(error) => {
+                self.sharing_failed(&error);
+                // The map keeps the target it had. That is a ring only if the
+                // window has moved to another device since.
+                if self.sharing() {
+                    self.stop_sharing();
+                }
+            }
+        }
+    }
+
+    /// Puts off the next try, and says so once for failures in a row.
+    #[cfg(shared_frames)]
+    fn sharing_failed(&mut self, error: &str) {
+        if self.share_retry.at.is_none() {
+            eprintln!(
+                "rendering on the window's device failed: {error}; reading frames back until it works"
+            );
+        }
+        self.share_retry.failed(Instant::now());
+    }
+
+    /// Has the map render into a ring of textures on the window's device. If
+    /// that fails, it goes on rendering where it did.
+    #[cfg(shared_frames)]
+    fn attach_ring(&mut self) -> Result<(), String> {
         let (Some(map), Some(gpu)) = (&mut self.map, &self.gpu) else {
-            // `create_map` attaches it when it makes the map.
-            return;
+            return Ok(());
         };
-        let (ring, borrowed) = Ring::new(gpu, self.size);
+        let (ring, borrowed) = Ring::new(gpu, self.size)?;
         let device = Device::webgpu(
             gpu.instance.clone(),
             gpu.device.clone(),
             gpu.queue.clone(),
             Ring::FORMAT,
         );
-        let attached = map.set_target(MapTarget::Borrowed {
+        map.set_target(MapTarget::Borrowed {
             size: MapSize::new(self.size.0, self.size.1),
             ring: borrowed,
             device,
             // Slint draws on the very queue the map submits to, so a frame is
             // drawn before the window samples it without waiting for the GPU.
             producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
-        });
+        })
+        .map_err(|error| error.to_string())?;
+        self.ring = Some(ring);
+        self.target_size = self.size;
         self.stalled = false;
-        match attached {
-            Ok(()) => self.ring = Some(ring),
+        Ok(())
+    }
+
+    /// Moves the map back to a device of its own, keeping its style.
+    #[cfg(shared_frames)]
+    fn stop_sharing(&mut self) {
+        let Some(map) = &mut self.map else { return };
+        let size = MapSize::new(self.size.0, self.size.1);
+        if let Err(error) = map.set_target(MapTarget::Offscreen { size, device: None }) {
+            eprintln!("reading frames back failed: {error}");
+            self.drop_map();
+            return;
+        }
+        self.ring = None;
+        self.stalled = false;
+        self.target_size = self.size;
+        self.dirty = true;
+    }
+
+    /// Brings the render target to the current size, rather than making the map
+    /// again: that keeps the renderer, the tiles and the loaded style.
+    fn resize_target(&mut self) {
+        #[cfg(shared_frames)]
+        if self.sharing() {
+            match self.resize_ring() {
+                Ok(()) => self.target_size = self.size,
+                Err(error) => {
+                    self.sharing_failed(&error);
+                    self.stop_sharing();
+                }
+            }
+            return;
+        }
+        let Some(map) = &mut self.map else { return };
+        let extent = LogicalExtent::new(MapSize::new(self.size.0, self.size.1), 1.0);
+        match map.resize(extent) {
+            Ok(()) => self.target_size = self.size,
             Err(error) => {
-                eprintln!("rendering on the window's device failed: {error}; reading frames back");
-                self.gpu = None;
+                eprintln!("resizing the render target failed: {error}");
                 self.drop_map();
             }
         }
     }
 
-    /// Brings the render target to the current size.
-    fn resize_target(&mut self) -> Result<(), String> {
-        let Some(map) = &mut self.map else {
+    /// Replaces the ring by one of the current size.
+    #[cfg(shared_frames)]
+    fn resize_ring(&mut self) -> Result<(), String> {
+        let (Some(map), Some(ring), Some(gpu)) = (&mut self.map, &mut self.ring, &self.gpu) else {
             return Ok(());
         };
-        let extent = LogicalExtent::new(MapSize::new(self.size.0, self.size.1), 1.0);
-        #[cfg(shared_frames)]
-        if let (Some(ring), Some(gpu)) = (&mut self.ring, &self.gpu) {
-            // A ring's textures have a fixed size, and the map takes new ones
-            // only once none of the old is acquired. The UI's are given up:
-            // the map never draws into a replaced texture again, and the
-            // window keeps its own reference to the one on screen.
-            for frame in ring.held.iter_mut().filter_map(Option::take) {
-                if let Err(error) = map.discard_frame(frame) {
-                    eprintln!("giving up a frame failed: {}", error.error);
-                }
+        // A ring's textures have a fixed size, and the map takes new ones only
+        // once none of the old is acquired. The UI's are given up: the map
+        // never draws into a replaced texture again, and the window keeps its
+        // own reference to the one on screen.
+        for frame in ring.held.iter_mut().filter_map(Option::take) {
+            if let Err(error) = map.discard_frame(frame) {
+                eprintln!("giving up a frame failed: {}", error.error);
             }
-            let (replacement, borrowed) = Ring::new(gpu, self.size);
-            map.set_ring(extent, borrowed)
-                .map_err(|error| error.to_string())?;
-            *ring = replacement;
-            self.stalled = false;
-            return Ok(());
         }
-        map.resize(extent).map_err(|error| error.to_string())
+        let (replacement, borrowed) = Ring::new(gpu, self.size)?;
+        let extent = LogicalExtent::new(MapSize::new(self.size.0, self.size.1), 1.0);
+        map.set_ring(extent, borrowed)
+            .map_err(|error| error.to_string())?;
+        *ring = replacement;
+        self.stalled = false;
+        Ok(())
     }
 
     /// Starts a fly-to that is waiting, or otherwise puts the camera where the
@@ -1031,7 +1181,8 @@ impl Engine {
         }
     }
 
-    /// Creates the map, starts loading its style and attaches a render target.
+    /// Creates the map, starts loading its style and attaches a render target on
+    /// a device of the map's own. `prepare` moves it to the window's.
     fn create_map(&mut self) -> Result<(), String> {
         if self.context.is_none() {
             let options = ContextOptions {
@@ -1053,12 +1204,11 @@ impl Engine {
         let inbox = Arc::clone(&self.inbox);
         map.set_waker(Some(Arc::new(move || inbox.wake())));
         map.load_style_url(&self.style_url);
-        // A device of the map's own, until the window's is known.
         map.set_target(MapTarget::Offscreen { size, device: None })
             .map_err(|error| error.to_string())?;
         self.map = Some(map);
-        #[cfg(shared_frames)]
-        self.attach_ring_or_read_back();
+        self.target_size = self.size;
+        self.dirty = true;
         Ok(())
     }
 }

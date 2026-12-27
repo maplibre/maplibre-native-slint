@@ -26,6 +26,8 @@ mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "
 # list of platforms in step with `build.rs`.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030"] }
+# Waits for wgpu to say whether it could make the textures the map shares.
+pollster = "1.0.3"
 
 [build-dependencies]
 slint-build = "1.19.1"

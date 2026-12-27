@@ -92,6 +92,10 @@ picks up finished frames. There are two ways for a frame to get across:
   window's device is known. The map renders on a wgpu device of its own and the
   pixels are copied. On Linux that device needs a Vulkan driver too.
 
+If sharing fails while the app runs, such as for want of GPU memory, frames are
+read back and sharing is tried again after 1 second, then after longer waits of
+up to 10 seconds. A map that cannot be made at all is tried again the same way.
+
 Three things about sharing are easy to break:
 
 - Slint asks wgpu for WebGL2's limits by default. The map's shaders need more,
@@ -101,6 +105,8 @@ Three things about sharing are easy to break:
   surface out of date, as on X11, and from a timer when Slint resizes the window
   itself, as on Wayland. So the map is paused while the event loop is awake. It
   goes on once Slint has drawn the window, or the loop is about to sleep.
+  Anything that uses the device belongs in `Engine::render`, which respects the
+  pause, and not in `Engine::apply`, which does not.
 - A texture goes back to the map only once the GPU has finished the draws that
   sampled it.
 

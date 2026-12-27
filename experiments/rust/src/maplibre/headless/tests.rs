@@ -193,6 +193,48 @@ fn moving_the_camera_cancels_a_fly_to() {
     assert_eq!(map.camera(), taken_back);
 }
 
+#[test]
+fn a_map_lost_in_flight_is_not_made_again_in_a_loop() {
+    if !renderer_tests_enabled() {
+        return;
+    }
+    let mut engine = Engine::new(
+        (64, 48),
+        flat_style("lost", "#ffffff"),
+        MapCamera::default(),
+        Arc::default(),
+        Arc::default(),
+    );
+    engine.apply(Command::FlyTo {
+        camera: MapCamera {
+            lat: 35.0,
+            lon: 139.0,
+            zoom: 5.0,
+            ..MapCamera::default()
+        },
+        duration: Some(Duration::from_secs(60)),
+        id: 1,
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !engine.animating {
+        assert!(Instant::now() < deadline, "the flight never took off");
+        engine.pump();
+        if engine.wants_frame() {
+            engine.render();
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // No target can have this size: resizing to it loses the map, and making
+    // another fails too.
+    engine.apply(Command::Resize((0, 48)));
+    assert!(engine.map.is_none());
+    assert!(engine.wants_frame());
+    assert!(engine.render().is_none());
+    assert!(engine.map.is_none());
+    assert!(!engine.wants_frame(), "it would try again without a pause");
+}
+
 /// Waits for a future that has no executor to run on, as wgpu's do not need
 /// one outside a browser.
 #[cfg(shared_frames)]

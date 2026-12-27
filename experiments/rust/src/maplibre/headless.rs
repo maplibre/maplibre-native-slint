@@ -718,6 +718,7 @@ impl Engine {
     fn drop_map(&mut self) {
         self.map = None;
         self.flying = None;
+        self.animating = false;
         self.stalled = false;
         self.status.style_loaded.store(false, Ordering::Relaxed);
         #[cfg(shared_frames)]
